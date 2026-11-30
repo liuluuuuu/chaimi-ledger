@@ -13,8 +13,9 @@ function themeMode(){ try{ return localStorage.getItem("chaimi_theme") || "auto"
 function applyTheme(){
   const m = themeMode();
   const dark = m === "dark" || (m === "auto" && (hostDark !== null ? hostDark : themeMQ.matches));
-  const flip = (document.body.dataset.theme === "dark") !== dark;   // 明暗实际翻转才重绘图表
-  document.body.dataset.theme = dark ? "dark" : "light";
+  const flip = (document.documentElement.dataset.theme === "dark") !== dark;   // 明暗实际翻转才重绘图表
+  // <html> 的 data-theme 是主题的唯一权威：CSS 变量、画布底色、配色方案都跟着它走（base.css）
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
   const icon = (id, on) => { const el = document.getElementById(id); if(el) el.style.display = on ? "block" : "none"; };
   icon("ic-sun-ai", m === "light"); icon("ic-moon-ai", m === "dark"); icon("ic-auto-ai", m === "auto");
   try{ localStorage.setItem("chaimi_theme_dark", dark ? "1" : "0"); }catch(_){}
@@ -47,4 +48,4 @@ syncHost();
    visibilitychange 重读；不离开 App 的快捷切换由上面 prefers-color-scheme 变化
    事件兜住（webview 透传系统深色的机型，iOS 即如此） */
 document.addEventListener("visibilitychange", () => { if(document.visibilityState === "visible" && !hostLive) syncHost(); });
-applyTheme();   // 初始同步图标（body 明暗已由内联脚本先行设置，此处幂等）
+applyTheme();   // 初始同步图标（html 明暗已由 head 内联脚本先行设置，此处幂等）

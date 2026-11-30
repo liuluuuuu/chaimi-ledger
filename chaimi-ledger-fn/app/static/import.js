@@ -230,7 +230,7 @@ async function loadBatches(){
   if(!sc.isCurrent()) return;
   document.querySelector("#batchTable tbody").innerHTML = bs.map(b=>
     `<tr><td>${(b.imported_at||"").slice(0,16)}</td><td>${esc(b.filename)}</td><td>${esc(b.source)}</td><td>${b.count}</td>
-     <td><button class="btn btn-ghost" style="padding:4px 10px;font-size:12px" onclick="undoBatch(${b.id})">撤销</button></td></tr>`).join("") ||
+     <td><button class="btn btn-ghost ro-hide" style="padding:4px 10px;font-size:12px" onclick="undoBatch(${b.id})">撤销</button></td></tr>`).join("") ||
     '<tr><td colspan="5" class="sub">暂无批次</td></tr>';
 }
 async function undoBatch(id){

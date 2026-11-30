@@ -41,7 +41,7 @@
   /* ===== 马卡龙 8 色系（每个功能模块一个独立色相）=====
      每系 5 级：bg50(填充) → bg100(底) → border(边) → primary(图标/按钮) → fg(文字)
      与 nav-item data-p 映射：ai→purple / list→blue / cal→mint / stats→peach
-                           / renqing→pink / chat→teal / settings→gray / io→butter */
+                           / renqing→pink / acc→teal / settings→gray / io→butter */
   --m-purple-50:#F3EEFE;  --m-purple-100:#E5D9FA;  --m-purple-bd:#CFB8F0;  --m-purple:#9B7FE8;  --m-purple-fg:#6B4FB8;
   --m-blue-50:#EAF2FC;    --m-blue-100:#D2E2F8;    --m-blue-bd:#A8C5EC;    --m-blue:#5A9DE6;    --m-blue-fg:#2E6FB8;
   --m-mint-50:#E6F6EE;    --m-mint-100:#C9EBD7;    --m-mint-bd:#95D6B0;    --m-mint:#5DBF8A;    --m-mint-fg:#2F8B5E;
@@ -188,13 +188,16 @@ body{overflow:hidden}
 /* renqing 樱花粉 */
 .nav-item.on[data-p="renqing"]{background:var(--m-pink-100);color:var(--m-pink-fg)}
 .nav-item.on[data-p="renqing"]::before{background:var(--m-pink)}
+/* acc 青绿（账户与预算） */
+.nav-item.on[data-p="acc"]{background:var(--m-teal-100);color:var(--m-teal-fg)}
+.nav-item.on[data-p="acc"]::before{background:var(--m-teal)}
 /* settings 莫兰迪灰 */
 .nav-item.on[data-p="settings"]{background:var(--m-gray-100);color:var(--m-gray-fg)}
 .nav-item.on[data-p="settings"]::before{background:var(--m-gray)}
 /* io 奶黄 */
 .nav-item.on[data-p="io"]{background:var(--m-butter-100);color:var(--m-butter-fg)}
 .nav-item.on[data-p="io"]::before{background:var(--m-butter)}
-.nav-item.on::before{content:"";position:absolute;left:-8px;top:10px;bottom:10px;width:3px;border-radius:2px}   /* 形状在此单源；颜色由上方七个 data-p 分支给（侧栏按钮全部带 data-p） */
+.nav-item.on::before{content:"";position:absolute;left:-8px;top:10px;bottom:10px;width:3px;border-radius:2px}   /* 形状在此单源；颜色由上方八个 data-p 分支给（侧栏按钮全部带 data-p） */
 .nav-item .bdg{display:inline-block;font-size:11px;background:var(--pending);color:#fff;border-radius:999px;padding:0 7px;line-height:17px}
 /* 主区 = 纵向 flex 列：gbar（sticky 钉顶）在流内占掉顶栏高，AI 页 flex:1 填满剩余。
    scrollbar-gutter:stable 常驻滚动条槽位：切页时滚动条出现/消失不再让内容列左右跳动 */
@@ -211,6 +214,8 @@ body{overflow:hidden}
    gbar-inner 承担，避免双重内距错位 */
 .gbar-inner{flex:1;min-width:0;max-width:1400px;margin:0 auto;padding:0 clamp(16px,4vw,64px)}
 .gbar-row{display:flex;align-items:center;gap:8px;min-height:34px}
+/* 范围条 + 右侧「按用户筛选」：范围条 min-width:0 可横向滚动，用户下拉不参与滚动，
+   窄屏下范围条被挤瘦，它仍完整留在最右 */
 .gbar .scope-slot{margin-left:auto;display:flex;justify-content:flex-end;align-items:center;gap:6px;min-width:0}
 
 .gb-user{display:inline-flex;align-items:center;gap:8px;border:none;background:none;color:var(--fg);
@@ -227,20 +232,43 @@ body{overflow:hidden}
 .schips::-webkit-scrollbar{display:none}
 /* 横向可滚时右缘渐隐提示（滚动条已隐藏，不提示会以为右侧没内容；syncScopeChips 实测切换） */
 .schips.can-scroll{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 22px),transparent 100%);mask-image:linear-gradient(to right,#000 calc(100% - 22px),transparent 100%)}
-/* 取值控件（月/年）与胶囊同尺寸同圆角，选中时同款蓝底——消除基线参差与双选中态歧义 */
-.schips input,.schips select{flex:none;height:30px;padding:0 12px;font-size:13px;border-radius:999px;border:1px solid var(--border);background:var(--card);color:var(--fg);font-family:inherit}
+/* 取值控件（月/年）与胶囊同尺寸同圆角，选中时同款蓝底——消除基线参差与双选中态歧义。
+   #appUser 不在 .schips 里，所以在这里带上，样式跟胶囊同款 */
+.schips input,.schips select,#appUser{flex:none;height:30px;padding:0 12px;font-size:13px;border-radius:999px;border:1px solid var(--border);background:var(--card);color:var(--fg);font-family:inherit}
 
-#appScope,#monthSel,#yearSel,#sc_from,#sc_to{
+#appScope,#appUser,#monthSel,#yearSel,#sc_from,#sc_to{
   padding:0 24px 0 12px;text-align:left;field-sizing:content;
   background-image:url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%238B92A6' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   background-repeat:no-repeat;background-position:right 9px center}
 
 #appScope{width:calc(3em + 36px)}   /* 3 个字 + 箭头区（左12右24） */
+/* 按用户筛选：没选时显示「用户」（和「月」「年」一样是选项名），选了谁显示谁的名字。
+   宽度随名字走，2 到 8 个字之外用省略号（38 = 左右内距 + 边框）；顶栏一行放不下时它先让
+   （flex-shrink 给得大），范围条不受挤 */
+#appUser{flex:0 20 auto;min-width:calc(2em + 38px);max-width:calc(8em + 38px);text-overflow:ellipsis}
 /* 不支持 field-sizing 的旧内核回退：按内容上限定宽（宁宽勿压） */
 @supports not (field-sizing: content){
   #monthSel{width:12ch}#yearSel{width:10ch}#sc_from,#sc_to{width:15ch}
+  #appUser{width:calc(3em + 38px)}   /* 输入框缺省宽约 20 个字，不定宽会把范围条挤出去 */
 }
-.schips input:hover,.schips select:hover{background:var(--hover)}
+.schips input:hover,.schips select:hover,#appUser:hover{background:var(--hover)}
+/* 选了具体的人 = 筛选生效，胶囊亮起（同流水页「最近」那种选中的筛选按钮） */
+#appUser.on{background:var(--primary-bg);color:var(--primary-fg);border-color:var(--primary-2)}
+
+/* 手机（≤480）：顶栏这一行要同时放下菜单、当前记账人和「范围条 + 用户筛选」，整体收紧，
+   让范围条和用户筛选留在用户名右边同一行（360 宽、三个字的名字也放得下）：
+   行里的 spacer 不显示（范围条自己 margin-left:auto 靠右，spacer 白占两个间隙），
+   行内间距和记账人按钮内距收紧，胶囊内距收到左 6 右 18、范围条间距 4，
+   范围胶囊按内容定宽（「月」「年」不用按「自定义」三个字留白） */
+@media(max-width:480px){
+  .gbar-row{gap:4px}
+  .gbar-row > .spacer{display:none}
+  .gb-user{padding:6px 6px 6px 2px;gap:6px}
+  .schips{gap:4px}
+  #appScope,#appUser,#monthSel,#yearSel,#sc_from,#sc_to{padding:0 18px 0 6px;background-position:right 5px center}
+  #appUser{min-width:calc(2em + 26px);max-width:calc(4em + 26px)}   /* 内距收紧了宽度跟着算；名字最多显示 4 个字 */
+  @supports (field-sizing: content){#appScope{width:auto}}
+}
 
 .gbar .gbar-menu{display:none}
 
@@ -248,6 +276,9 @@ body{overflow:hidden}
    只留页面自身工具行；底界线一并去掉与页面融为一体（手机端恢复显示见下方媒体查询）。
    三页名单用 :is() 单点——此前三元选择器列表抄 5 处，新增无汇总页要改 5 处 */
 body:is([data-page="renqing"], [data-page="io"], [data-page="settings"]) .gbar{display:none;border-bottom:none}
+/* 账户页：顶栏要范围条（消费金额/预算进度随范围），但无汇总数据——gbar 保留、只隐汇总行
+   （不进上面 :is 名单：整条隐藏会把范围条一起藏掉，桌面手机同款） */
+body[data-page="acc"] .gsum{display:none}
 .icon-btn{width:34px;height:34px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--card);color:var(--muted);display:flex;align-items:center;justify-content:center;transition:background .18s,color .18s,border-color .18s;position:relative}
 .icon-btn:hover{background:var(--hover);color:var(--fg);border-color:var(--primary-2)}
 .spacer{flex:1}
@@ -261,8 +292,9 @@ body:is([data-page="renqing"], [data-page="io"], [data-page="settings"]) .gbar{d
    定宽后 max-width 封顶 + auto 边距居中，与块布局同效 */
 .page{display:none;flex:0 0 auto;width:100%;padding:20px clamp(16px,4vw,64px);max-width:1400px;margin:0 auto}
 /* 应用外壳化：页面占满 .main 剩余高、自身内部滚动（与 #tab-list/#tab-ai 同范式）——
-   顶栏常驻不再依赖 .main 滚动+sticky；汇总条恒在滚动容器外，「上滑收起汇总」
-   （ledger.js）因此在所有页面都无反馈环。#tab-list.on/#tab-ai.on 各自的 flex 规则
+   顶栏常驻不再依赖 .main 滚动+sticky。汇总条虽然在滚动容器外，它和滚动区是上下相邻的
+   flex 行：汇总条收起时滚动区跟着变高，可滚动距离会变，「上滑收起汇总」（ledger.js）
+   因此要同步给滚动区补 padding-top。#tab-list.on/#tab-ai.on 各自的 flex 规则
    按 id 特异性覆盖 display，内部滚动容器不变 */
 .page.on{display:block;flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
 .card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:18px;box-shadow:var(--shadow)}
@@ -446,10 +478,18 @@ body:is([data-page="renqing"], [data-page="io"], [data-page="settings"]) .gbar{d
 /* 机器人凭证过期常驻横幅（core.js 动态创建）：叠于一切之上、Toast 之下 */
 .bot-banner{position:fixed;top:0;left:0;right:0;z-index:var(--z-banner);background:#f59e0b;color:#fff;text-align:center;font-size:13px;padding:6px;cursor:pointer}
 
+/* 画布底色与配色方案（两页共用）：随 <html> 的 data-theme 自动切换——该属性首帧由 head
+   内联脚本设定、应用内切换时由 theme.js 改，所以这里不需要任何脚本同步。浅色取应用底，
+   深色取窗口底（近黑：应用底 --bg 是深蓝，开屏那一下用户要的是黑）。样式表加载之前的
+   画布颜色由 <meta name="color-scheme"> 按系统深浅决定 */
+html{background:var(--bg);color-scheme:light}
+html[data-theme="dark"]{background:var(--win);color-scheme:dark}
+
 /* 首帧门控（app/home 两页共用：head 内联脚本加 gate-hold，判定完成后经 gateLift 揭层，
-   定义在 theme-boot.js）。判定期间盖一层启动画面（主题色底 + 静止图标）；揭层时加
+   定义在两页 head 内联脚本）。判定期间盖一层启动画面（与画布同色 + 静止图标）；揭层时加
    gate-fade 让底和图标一起渐隐，页面从下面透出，260ms 后移除两个类 */
 html.gate-hold body::before{content:"";position:fixed;inset:0;background:var(--bg);z-index:9999;transition:opacity .25s ease}
+html.gate-hold[data-theme="dark"] body::before{background:var(--win)}
 html.gate-hold body::after{content:"";position:fixed;left:50%;top:38%;width:72px;height:72px;margin:-36px 0 0 -36px;
   background:url("../images/icon-256.png") center/cover no-repeat;border-radius:18px;z-index:10000;transition:opacity .25s ease}
 html.gate-fade.gate-hold body::before,

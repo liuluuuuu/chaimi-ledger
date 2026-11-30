@@ -1,5 +1,12 @@
 .empty svg{margin:0 auto 10px;opacity:.45}
 
+/* ===== 只读账本 ===== */
+/* 所有者把共享权限设成「只读」时，对方页面的 body 带 data-ro（core.js 的 loadAll/syncLedgers 按账本列表打上）：
+   带 ro-hide 的是写入口，整体不显示；带 ro-only 的说明只在只读时出现。服务端的写接口同样一律拒绝 */
+body[data-ro] .ro-hide{display:none!important}
+.ro-only{display:none}
+body[data-ro] .ro-only{display:block}
+
 /* ===== 归属蝴蝶图（方案 U：中心人名，左红=支出右绿=收入） ===== */
 .attr-butterfly{margin-top:10px}
 .attr-b-axis{display:flex;font-size:11px;color:var(--muted);margin-bottom:4px}
@@ -73,6 +80,8 @@
 .ai-chip-stack .rot-b{animation:aiRotB 8s ease infinite}
 @keyframes aiRotA{0%,42.5%{opacity:1;visibility:visible}50%,92.5%{opacity:0;visibility:hidden}100%{opacity:1;visibility:visible}}
 @keyframes aiRotB{0%,42.5%{opacity:0;visibility:hidden}50%,92.5%{opacity:1;visibility:visible}100%{opacity:0;visibility:hidden}}
+/* 只读账本：三个记账示例 Chip 带了 ro-hide 不显示，剩下的一组查账 Chip 居中占一列（不占满整行） */
+body[data-ro] .ai-chips{grid-template-columns:minmax(0,320px);justify-content:center}
 
 .ai-entry{display:flex;gap:9px;margin-bottom:9px}
 #tab-ai.chat-on .ai-entry{display:none}
@@ -146,7 +155,7 @@
 #txList{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain}
 
 /* 流水页上滑收起汇总：#txList 滚动 1:1 驱动 #gsum 高度（ledger.js 绑定）——汇总/
-   搜索框随流水上滑，收到底（sum-pin）后筛选按钮/搜索框顶在顶栏正下方（结构化钉顶
+   搜索框随流水上滑，收到底后筛选按钮/搜索框顶在顶栏正下方（结构化钉顶
    天然顶住）；滚回顶部展开复位，离开流水页由 showPage 复位。
    overflow:hidden：收起时裁内容；同时建立 BFC 收住 .sb-cells 的 margin-top:6px
    （否则子级 margin 穿透折叠到 gsum 外，高度控制不完整） */
@@ -379,6 +388,12 @@
 table{width:100%;border-collapse:collapse;font-size:13.5px}
 th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line);vertical-align:top}
 th{color:var(--muted);font-weight:500;font-size:12px}
+/* 共享弹窗里的两张表（成员、打开过应用的用户）：用户名和同一行的控件排在一条线上——格子垂直居中，
+   成员表的权限下拉按「移除」的尺寸收小（同字号、同内距）。名字格允许任意处折行：没有空格的长用户名
+   否则会把这一列撑宽，把权限下拉和「移除」挤出弹窗 */
+#shareMask th,#shareMask td{vertical-align:middle}
+#shareMask td:first-child{word-break:break-all}
+#shareTable select{width:auto;padding:4px 10px;font-size:12px}
 
 /* ===== 设置页（应用内页面，与其他菜单一致） ===== */
 .st-head{display:flex;align-items:center;gap:12px;margin-bottom:14px;flex-wrap:wrap}
@@ -396,7 +411,6 @@ th{color:var(--muted);font-weight:500;font-size:12px}
 .st-sec input:focus,.st-sec select:focus{outline:2px solid var(--primary-2);outline-offset:1px;border-color:var(--primary-2)}
 .st-sec .row{display:flex;gap:8px;flex-wrap:wrap}.st-sec .row>*{flex:1;min-width:0}
 .st-sec .row.ug-add>#atg_av{flex:0 0 auto}
-#accScopeSlot .schips input{flex:0 1 auto;width:auto;min-width:0}
 
 .attr-m:not(:last-child)::after{content:"、"}
 #ledgerTable td{vertical-align:middle}
@@ -413,7 +427,6 @@ th{color:var(--muted);font-weight:500;font-size:12px}
   #ledgerTable td:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   #ledgerTable .lg-cur{padding:5px 4px;font-size:12px}
   #ledgerTable .btn{padding:4px 8px;font-size:12px}
-  #accTable td:nth-child(2){white-space:nowrap;font-size:12.5px}   /* 账户表金额列防折行压字 */
 }
 
 .lg-addrow{display:grid;grid-template-columns:1fr 130px 70px;align-items:center}
@@ -424,11 +437,69 @@ th{color:var(--muted);font-weight:500;font-size:12px}
 }
 .lg-addrow>*{margin:0 6px}
 .lg-addrow>input,.lg-addrow>select{width:auto;min-width:0}   /* 特异性须压过 .st-sec input/select 的 width:100%（否则在 grid 列内溢出 12px） */
-.st-sec .row.bdg-row{gap:8px}
-.st-sec .row.bdg-row>*{flex:0 0 auto}
-.st-sec .row.bdg-row .bdg-lbl{display:inline;margin:0;font-size:13px;color:var(--muted)}
-.st-sec .row.bdg-row>#bdg_amt{width:110px;flex:0 0 110px}
-.st-sec .row.bdg-row>#bdg_stat{flex:1 1 0;min-width:0;text-align:right;font-variant-numeric:tabular-nums;font-feature-settings:"tnum"}
+
+/* ===== 账户与预算页（一级页面，范围条在顶栏） ===== */
+.acc-head{margin-bottom:14px}
+.acc-head h1{font-size:18px;font-weight:600;line-height:1.3}
+.acc-head .sub{margin-top:4px}
+/* 预算卡：大数字 + 进度条；未设预算或「全部」范围时进度区整块隐藏（accLoad 控制） */
+.acc-bdg-hero{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+.acc-bdg-big{font-size:30px;font-weight:600;line-height:1.15;letter-spacing:-.5px}
+.acc-bdg-rest{text-align:right}
+.acc-bdg-rest .acc-bdg-big{font-size:20px;color:var(--m-teal-fg)}
+.acc-bar{height:10px;border-radius:999px;background:var(--chip);overflow:hidden}
+.acc-bar i{display:block;height:100%;border-radius:999px;background:var(--m-teal);transition:width .4s}
+.acc-bdg.over .acc-bar i{background:var(--expense)}   /* 超支态（accLoad 加 .over）：进度条与剩余金额一并变红 */
+.acc-bdg.over .acc-bdg-rest .acc-bdg-big{color:var(--expense)}
+.acc-bdg-foot{display:flex;justify-content:space-between;gap:8px;margin-top:8px;flex-wrap:wrap}
+/* 预算编辑行（原设置页 .row.bdg-row 迁来）：输入+保存靠左，口径补充文字吃右侧余宽 */
+.acc-bdg-edit{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:16px;padding-top:14px;border-top:1px dashed var(--border)}
+.acc-bdg-edit label{display:inline;margin:0;font-size:13px}
+.acc-bdg-edit>#bdg_amt{width:110px}
+.acc-bdg-edit>*{flex:0 0 auto}
+.acc-bdg-edit>.bdg-stat{flex:1 1 0;min-width:0;text-align:right}
+/* —— 账户卡片区：卡片网格（合计卡 + 每账户一卡 + 添加卡） —— */
+.acc-sec-head{display:flex;justify-content:space-between;align-items:center;margin:18px 0 10px;gap:10px;flex-wrap:wrap}
+.acc-sec-head .st-h2{margin:0}
+.acc-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(235px,1fr));gap:10px}
+#accCards{display:contents}   /* 容器不产生盒：动态卡与静态添加卡同为网格直接子元素 */
+.acc-cell{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px;box-shadow:var(--shadow);position:relative;display:flex;flex-direction:column;gap:6px;min-height:118px}
+.acc-cell.edit{padding-right:38px}   /* 编辑态让位右上角删除钮 */
+.acc-del{position:absolute;top:8px;right:8px;width:24px;height:24px;border-radius:50%;border:1px solid var(--expense);color:var(--expense);background:var(--card);font-size:12px;line-height:1;display:flex;align-items:center;justify-content:center;padding:0;cursor:pointer}
+/* 首位合计卡：teal 浅底与页面主题同色系 */
+.acc-cell.acc-sum{background:var(--m-teal-50);border-color:var(--m-teal-bd);box-shadow:none}
+.acc-sum .acc-amt{color:var(--m-teal-fg)}
+/* 图标色块：色值全部由 acc.js inline 写入（银行/平台固定 hex，兜底马卡龙 CSS 变量随主题） */
+.acc-ic{width:38px;height:38px;border-radius:11px;display:flex;align-items:center;justify-content:center;flex:none}
+.acc-ic b{color:#fff;font-size:17px;font-weight:600;font-family:inherit;line-height:1}
+.acc-cell-top{display:flex;align-items:center;gap:10px}
+.acc-name{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.acc-amt{font-size:19px;font-weight:600;letter-spacing:-.3px}
+.acc-amt.acc-zero{color:var(--muted)}
+.acc-foot{margin-top:auto;display:flex;flex-direction:column;gap:5px}
+.acc-share{height:5px;border-radius:999px;background:var(--chip);overflow:hidden}
+.acc-share i{display:block;height:100%;border-radius:999px}
+/* 末位添加卡：虚线占位，点开原位变输入表单（.on 态） */
+.acc-cell.acc-add{border-style:dashed;box-shadow:none;cursor:pointer;transition:border-color .15s,background .15s,color .15s;align-items:center;justify-content:center;color:var(--muted)}
+.acc-add:hover{border-color:var(--m-teal);color:var(--m-teal-fg);background:var(--m-teal-50)}
+.acc-add-idle{display:flex;flex-direction:column;align-items:center;gap:6px;font-size:13px;border:none;background:none;color:inherit;padding:0}
+.acc-add-idle .plus{width:30px;height:30px;border-radius:50%;border:1.5px dashed currentColor;display:flex;align-items:center;justify-content:center;font-size:16px}
+.acc-add-form{display:none;width:100%;flex-direction:column;gap:8px}
+.acc-add.on{cursor:default;color:var(--fg)}
+.acc-add.on:hover{border-color:var(--border);background:var(--card)}
+.acc-add.on .acc-add-idle{display:none}
+.acc-add.on .acc-add-form{display:flex}
+.acc-add-form .ops{display:flex;gap:8px}
+.acc-add-form .ops .btn{flex:1;padding:7px 10px;font-size:13px}
+@media(max-width:640px){
+  .acc-bdg-hero{flex-direction:column;align-items:flex-start;gap:8px}
+  .acc-bdg-rest{text-align:left}
+  .acc-bdg-edit>.bdg-stat{flex-basis:100%;text-align:left}   /* 口径补充独占一行，不与保存按钮挤 */
+  .acc-grid{grid-template-columns:repeat(2,minmax(0,1fr))}   /* 手机两列。下限写 0：写成 1fr 时列会被内容撑开，添加卡一展开两列就一宽一窄 */
+  .acc-cell{min-height:0}
+  /* 窄卡里名称最多三行：两行放不下「农业银行信用卡(9752)」这种带卡号的名字，编辑态还得让出删除钮的宽度 */
+  .acc-name{white-space:normal;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}
+}
 
 #bkTable th:last-child{width:100%}   /* 操作列吃满剩余宽：按钮才能贴到表格右缘（auto 布局下空表头列宽=内容宽） */
 #bkTable td{white-space:nowrap}   /* 其余列按最小内容宽分配，时间/大小防折行压字 */
@@ -454,7 +525,6 @@ th{color:var(--muted);font-weight:500;font-size:12px}
   .st-sec .row.ug-add .btn{padding-left:6px;padding-right:6px}
   .st-sec .row.ug-add>#atg_av{flex:0 0 auto}
   .st-sec .row.ug-add>#atg_name{flex:1 1 0}
-  .st-sec .row.bdg-row>#bdg_stat{flex:1 1 100%;margin-top:2px}
   .st-sec .row.bk-row>.bk-toggle{flex:0 0 100%}
   .st-sec .row.bk-row>div:not(.bk-toggle){flex:0 0 calc((100% - 20px) / 3);max-width:calc((100% - 20px) / 3);min-width:0}
   .st-sec .row input{width:100%;min-width:0}
@@ -515,7 +585,8 @@ th{color:var(--muted);font-weight:500;font-size:12px}
 .ui-pop{position:fixed;z-index:var(--z-modal-over);display:none;background:var(--card);border:1px solid var(--border);
   border-radius:14px;box-shadow:var(--shadow-lg);padding:14px;min-width:220px}
 #avPop{padding:8px;min-width:0}   /* 两只牛牛并排，无文字 */
-#ddPop{padding:8px;min-width:0}
+#ddPop{padding:8px;min-width:0;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);max-height:calc(100dvh - 16px);overflow-y:auto}
+/* 选项可能是用户起的名字，个数和长短都没数：超出屏幕时弹层自己滚动，不出屏幕 */
 /* 头像选择按钮（弹层 #avPop 大号 / 设置页 .st-avpick 小号）：公共骨架 + 各自尺寸 */
 #avPop .av-pick,.st-avpick button{border:2px solid transparent;background:var(--card);padding:2px;cursor:pointer}
 #avPop .av-pick{display:inline-block;width:56px;height:56px;border-radius:16px;margin:0 2px}
@@ -528,7 +599,7 @@ th{color:var(--muted);font-weight:500;font-size:12px}
 #avPop .av-pick:hover,.st-avpick button:hover{background:var(--hover)}
 .ui-pop .dt-grid{margin-top:2px}
 .dd-c{display:block;width:100%;text-align:left;border:none;background:none;color:var(--fg);font:inherit;
-  font-size:13px;padding:9px 12px;border-radius:8px;cursor:pointer;transition:background .15s}
+  font-size:13px;padding:9px 12px;border-radius:8px;cursor:pointer;transition:background .15s;white-space:normal;overflow-wrap:anywhere}
 .dd-c:hover{background:var(--hover)}
 .dd-c.sel{color:var(--primary-fg);background:var(--primary-bg);font-weight:600}
 

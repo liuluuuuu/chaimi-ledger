@@ -1,8 +1,8 @@
 /* ===== 基础工具单源（app.html 与 home.html 共载本文件）=====
    $/esc/qEsc/api/apiSend/makeSeq/ledgerScope/avatarUrl/pad2/nextDayStr/mkEditToggle，以及
-   设备记忆 Cookie 读写 ckGet/ckSet/ckDel（见下方设备记忆节），全部在此声明一次，
-   core.js 不再重复声明（此前 home 内联一份、catmgr 内置一份 qEsc 回退，三份漂移过
-   esc 写法）。makeSeq/ledgerScope 的完整语义注释见下方迟到响应守卫节。 */
+   Cookie 读写 ckGet/ckSet/ckDel、设备记忆（键 LEDGER_CK/userCk，读写 memGet/memSet/memDel），
+   全部在此声明一次，core.js 不再重复声明（此前 home 内联一份、catmgr 内置一份 qEsc 回退，
+   三份漂移过 esc 写法）。makeSeq/ledgerScope 的完整语义注释见下方迟到响应守卫节。 */
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 /* onclick 内联字符串转义：先 JS 字符串层（\ ' 换行），再 HTML 属性层 */
@@ -38,7 +38,7 @@ function nextDayStr(day){   // 裸日期 +1 天：作排他上界（to 为「dat
   return `${nd.getFullYear()}-${pad2(nd.getMonth()+1)}-${pad2(nd.getDate())}`;
 }
 const ymLabel = ym => /^\d{4}-\d{2}$/.test(ym) ? ym.replace("-","年")+"月" : ym;   // 'YYYY-MM' → 中文年月（月历标题/范围润色共用单源）
-function mkEditToggle(btnId, rerender){   // 「编辑 ⇄ 完成」状态机（settings 页账户/用户表、catmgr 抽屉共用单源）
+function mkEditToggle(btnId, rerender){   // 「编辑 ⇄ 完成」状态机（账户页、设置页用户表、catmgr 抽屉共用单源）
   const st = {on: false};
   st.toggle = () => { st.on = !st.on; const b = document.getElementById(btnId); if(b) b.textContent = st.on ? "完成" : "编辑"; rerender(); };
   return st;
@@ -59,12 +59,10 @@ function singleFlight(fn){
   return (...args) => p || (p = Promise.resolve(fn(...args)).finally(() => { p = null; }));
 }
 
-/* ===== 设备记忆：上次用的账本、每个账本上次用的用户（app/home 共用）=====
-   存在 Cookie 里：chaimi_ledger=账本id，chaimi_user_{账本id}=用户id。Cookie 会随每次
-   请求发给服务端，/ 入口据此直接决定给主界面还是选人页（server.py 的 index），老用户
-   打开应用不用再先过一遍 home。
-   Path 取应用根路径：飞牛网关下各应用同域，靠路径隔开；服务端续期时用的是同一个
-   Path（server.py 的 _app_page），两边必须一致，否则会变成两份同名 Cookie。 */
+/* ===== Cookie 读写（app/home 共用）=====
+   Cookie 随每次请求发给服务端，老用户打开应用不用再过一遍 home。Path 取应用根路径：飞牛网关下
+   各应用同域，靠路径隔开；服务端续期时用的是同一个 Path（server.py 的 _app_page），两边必须
+   一致，否则会变成两份同名 Cookie。 */
 function _ckPath(){
   // <base> 指向应用根（app 页由服务端注入，home 页自带 ../）。去掉末尾斜杠：入口地址
   // 带不带斜杠，浏览器都会把 Cookie 带上
@@ -83,4 +81,27 @@ function ckSet(name, val){
 }
 function ckDel(name){
   try{ document.cookie = `${name}=; path=${_ckPath()}; max-age=0`; }catch(_){}
+}
+
+/* ===== 设备记忆（app/home 共用）：一个键对应一个 id，localStorage 为主、Cookie 为辅，两边键名相同 =====
+   键：账本是 LEDGER_CK，记账人是 userCk(账本, 飞牛账号)——按飞牛账号分仓（_u{uid}），Cookie 和
+   localStorage 都只认设备不认登录者，家人共用同一浏览器时不分仓会互相顶进对方的记账人；没有网关
+   身份（本地开发/系统上下文）沿用不分仓旧名，与 server.py 的 _mem_user_key 同口径。
+   为什么两份：Cookie 服务端看得见（/ 入口据此决定直进主界面还是先去选人页），但真机日志显示有的
+   手机浏览器（鸿蒙）里同名 Cookie 存着两份、其中一份页面改不动、一直是旧值——只认 Cookie 时
+   「怎么选都回到原用户」「切了账还进老账本」；localStorage 在这些浏览器上可靠，但服务端看不见。
+   所以进哪个账本、哪个记账人只认 localStorage，Cookie 只给入口分流参考，读不准也只多过一次选人页。 */
+const LEDGER_CK = "chaimi_ledger";
+function userCk(lid, uid){ return "chaimi_user_" + lid + (uid ? "_u" + uid : ""); }
+function memGet(key){
+  try{ const v = localStorage.getItem(key); if(v) return +v || 0; }catch(_){}
+  return +ckGet(key) || 0;
+}
+function memSet(key, id){
+  try{ localStorage.setItem(key, String(id)); }catch(_){}
+  ckSet(key, id);
+}
+function memDel(key){
+  try{ localStorage.removeItem(key); }catch(_){}
+  ckDel(key);
 }

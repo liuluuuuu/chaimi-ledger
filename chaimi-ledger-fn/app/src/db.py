@@ -125,6 +125,8 @@ CREATE TABLE IF NOT EXISTS bot_seen (
 -- uid = 网关注入的 X-Trim-Userid（fnOS 用户 uid，唯一键；username 可改名仅显示）。
 CREATE TABLE IF NOT EXISTS ledger_members (
   ledger_id INTEGER NOT NULL, uid INTEGER NOT NULL,
+  -- 共享权限：rw=读写（可记账、改设置）；ro=只读（只能看，写接口一律 403）。所有者恒为读写
+  perm TEXT NOT NULL DEFAULT 'rw',
   -- 用户可见时间戳一律本地时（与 known_users/backup 同口径；created 两列刻意保 UTC，见 bot_core 撤销窗口注释）
   added_at TEXT DEFAULT (datetime('now','localtime')),
   PRIMARY KEY (ledger_id, uid));
@@ -291,6 +293,9 @@ def init_db() -> None:
         # owner_uid 已进 SCHEMA 建表列，此条只对多用户化之前的老库升级（新库 no-op）
         _ensure_column(conn, "ledgers", "owner_uid",
                        "ALTER TABLE ledgers ADD COLUMN owner_uid INTEGER")
+        # 共享权限列：多用户早期库没有，补列前的共享一律按读写（与那之前的行为一致）
+        _ensure_column(conn, "ledger_members", "perm",
+                       "ALTER TABLE ledger_members ADD COLUMN perm TEXT NOT NULL DEFAULT 'rw'")
         if conn.execute("SELECT COUNT(*) FROM ledgers").fetchone()[0] == 0:
             seed()
         _migrate(conn)
@@ -494,12 +499,37 @@ def _m_receipt_prefix_2026_11(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE transactions SET receipt_path=? WHERE rowid=?",
                      ("receipts/" + name, r["rid"]))
 
+def _m_account_tail_2026_11(conn: sqlite3.Connection) -> None:
+    """把混在账户列表中部的存量账户挪到各自账本末尾（一次性）。
+    成因：建账时播种的默认账户排序号是 0,1,2…，而 1.0.16 之前手工新建的账户排序号
+    落列默认值 0，按（排序号, 编号）排时就排到了默认账户中间。新建入口现在取
+    当时最大值 +1，这里只整理存量。
+    判据：排序号为 0，且同账本里有比它早建立（编号更小）、排序号却更大的账户。
+    按创建规则（播种依次递增、导入和新建都取当时最大值 +1），正常数据不会出现
+    这种倒挂，只可能是上面的默认值造成的。命中的按建立顺序接到末尾。
+    更早版本那种全部为 0 的库不满足判据，顺序保持不变；恢复旧备份重跑时，已挪走
+    的账户不再倒挂，所以重复执行是安全的。
+    标记名与被它取代的 m_account_sort_2026_11 不同：那版只把序号重编了一遍、
+    顺序没变；跑过那版的库记了旧标记，不能被这个标记跳过。"""
+    for (lid,) in conn.execute("SELECT DISTINCT ledger_id FROM accounts").fetchall():
+        rows = conn.execute(
+            "SELECT id, sort FROM accounts WHERE ledger_id=? ORDER BY id", (lid,)).fetchall()
+        nxt = max((r["sort"] or 0) for r in rows)   # 该账本当前最大的排序号
+        seen = 0   # 编号更小的账户里出现过的最大排序号
+        for r in rows:
+            s = r["sort"] or 0
+            if s == 0 and seen > 0:
+                nxt += 1
+                conn.execute("UPDATE accounts SET sort=? WHERE id=?", (nxt, r["id"]))
+            seen = max(seen, s)
+
 _MIGRATIONS = [
     ("m_housing_2026_10", _m_housing_2026_10),
     ("m_localtime_2026_11", _m_localtime_2026_11),
     ("m_hang_toacct_2026_11", _m_hang_toacct_2026_11),
     ("m_avatar_f_2026_11", _m_avatar_f_2026_11),
     ("m_receipt_prefix_2026_11", _m_receipt_prefix_2026_11),
+    ("m_account_tail_2026_11", _m_account_tail_2026_11),
 ]
 
 def _migrate(conn: sqlite3.Connection) -> None:
@@ -553,17 +583,24 @@ def year_range(year: str) -> tuple[str, str]:
 _REFUND_JOIN = ("FROM transactions r JOIN transactions o ON r.refund_for=o.id "
                 "AND r.type='transfer' AND o.type='expense'")
 
+def user_frag(user: int, col: str = "tags") -> tuple[str, list]:
+    """按记账用户（归属组）过滤的 WHERE 片段：流水的归属名在「组名 + 组内名单」里，和
+    server._ATTR_EXPR 的两条归组路径（名单映射 / 同名建组）同口径。范围条的「按用户筛选」
+    靠它落到统计、汇总条、账户和流水列表的各个查询。user=0 不过滤（空片段）；退款一侧
+    传 col="o.tags"——退款随原消费归人，和「归因原消费日」是同一个口径。"""
+    if not user:
+        return "", []
+    return (f" AND {jx(col)} IN (SELECT name FROM attributions WHERE group_id=? "
+            "UNION SELECT name FROM attribution_groups WHERE id=?)", [user, user])
+
 def _refund_sum(conn: sqlite3.Connection, ledger_id: int, dfrom: str, dto: str,
-                category_id: int | None = None) -> int:
-    """区间内已匹配退款合计（归因到原消费日，DESIGN 8.5.1 口径）。
-    category_id 非空时只统计该分类（分类统计同口径）。"""
-    sql = (f"SELECT COALESCE(SUM(r.amount),0) {_REFUND_JOIN} "
-           "WHERE o.ledger_id=? AND o.date>=? AND o.date<?")
-    args: list = [ledger_id, dfrom, dto]
-    if category_id is not None:
-        sql += " AND o.category_id=?"
-        args.append(category_id)
-    return conn.execute(sql, args).fetchone()[0]
+                user: int = 0) -> int:
+    """区间内已匹配退款合计（归因到原消费日，DESIGN 8.5.1 口径）。"""
+    ufrag, uargs = user_frag(user, "o.tags")
+    return conn.execute(
+        f"SELECT COALESCE(SUM(r.amount),0) {_REFUND_JOIN} "
+        f"WHERE o.ledger_id=? AND o.date>=? AND o.date<?{ufrag}",
+        (ledger_id, dfrom, dto, *uargs)).fetchone()[0]
 
 def refund_status(origin_cents: int, refund_cents: int) -> str:
     """退款状态单源判定（手动关联/导出直连/导入匹配/确认入库四路共用）：
@@ -571,72 +608,79 @@ def refund_status(origin_cents: int, refund_cents: int) -> str:
     异常形态）旧实现手动/导入两路已分叉（full vs partial），统一按 full；不足额 = partial。"""
     return "full" if refund_cents >= origin_cents else "partial"
 
-def stats_summary(conn: sqlite3.Connection, ledger_id: int, month: str) -> dict:
+def stats_summary(conn: sqlite3.Connection, ledger_id: int, month: str, user: int = 0) -> dict:
     dfrom, dto = month_range(month)
-    return stats_summary_range(conn, ledger_id, dfrom, dto)
+    return stats_summary_range(conn, ledger_id, dfrom, dto, user)
 
-def stats_summary_range(conn: sqlite3.Connection, ledger_id: int, dfrom: str, dto: str) -> dict:
+def stats_summary_range(conn: sqlite3.Connection, ledger_id: int, dfrom: str, dto: str,
+                        user: int = 0) -> dict:
+    ufrag, uargs = user_frag(user)
     r = conn.execute(
-        """SELECT COALESCE(SUM(CASE WHEN type='expense' THEN amount END),0) AS gross,
+        f"""SELECT COALESCE(SUM(CASE WHEN type='expense' THEN amount END),0) AS gross,
                COALESCE(SUM(CASE WHEN type='income' THEN amount END),0) AS income
-           FROM transactions WHERE ledger_id=? AND date>=? AND date<?""",
-        (ledger_id, dfrom, dto)).fetchone()
-    refund = _refund_sum(conn, ledger_id, dfrom, dto)
+           FROM transactions WHERE ledger_id=? AND date>=? AND date<?{ufrag}""",
+        (ledger_id, dfrom, dto, *uargs)).fetchone()
+    refund = _refund_sum(conn, ledger_id, dfrom, dto, user=user)
     return {"gross_expense": r["gross"], "refund_deduction": refund,
             "net_expense": r["gross"] - refund, "income": r["income"]}
 
 def stats_calendar(conn: sqlite3.Connection, ledger_id: int, month: str = "",
-                   dfrom: str = "", dto: str = "") -> list[dict]:
+                   dfrom: str = "", dto: str = "", user: int = 0) -> list[dict]:
     """按日聚合：支出/收入/退款扣减（退款归因原消费日，按日查一次）。
     dfrom/dto 缺省按 month 整月（统计页日历）；AI 对话传问句区间（如「上周每天」
     跨月时整月口径会漏天），此时 month 不参与。dfrom 含端、dto 排他上界。"""
     if not dfrom or not dto:   # 只传一端会让 date>=? AND date<? 恒空，整体回落整月
         dfrom, dto = month_range(month)
+    ufrag, uargs = user_frag(user, "o.tags")
     refunds: dict[str, int] = {}
     for r in conn.execute(
             f"SELECT substr(o.date,1,10) AS day, SUM(r.amount) AS amt {_REFUND_JOIN} "
-            "WHERE o.ledger_id=? AND o.date>=? AND o.date<? "
-            "GROUP BY day", (ledger_id, dfrom, dto)):
+            f"WHERE o.ledger_id=? AND o.date>=? AND o.date<?{ufrag} "
+            "GROUP BY day", (ledger_id, dfrom, dto, *uargs)):
         refunds[r["day"]] = r["amt"]
+    ufrag, uargs = user_frag(user)
     rows = conn.execute(
-        """SELECT substr(date,1,10) AS day,
+        f"""SELECT substr(date,1,10) AS day,
               SUM(CASE WHEN type='expense' THEN amount ELSE 0 END) AS expense,
               SUM(CASE WHEN type='income' THEN amount ELSE 0 END) AS income
-              FROM transactions WHERE ledger_id=? AND date>=? AND date<? GROUP BY day""",
-        (ledger_id, dfrom, dto)).fetchall()
+              FROM transactions WHERE ledger_id=? AND date>=? AND date<?{ufrag} GROUP BY day""",
+        (ledger_id, dfrom, dto, *uargs)).fetchall()
     return [{"day": r["day"], "expense": r["expense"], "income": r["income"],
              "refund": refunds.get(r["day"], 0),
              "net": r["expense"] - refunds.get(r["day"], 0)} for r in rows]
 
-def stats_category(conn: sqlite3.Connection, ledger_id: int, month: str, flow_type: str = "expense") -> list[dict]:
+def stats_category(conn: sqlite3.Connection, ledger_id: int, month: str, flow_type: str = "expense",
+                   user: int = 0) -> list[dict]:
     dfrom, dto = month_range(month)
-    return stats_category_range(conn, ledger_id, dfrom, dto, flow_type)
+    return stats_category_range(conn, ledger_id, dfrom, dto, flow_type, user)
 
 # 「未分类」桶名单源：stats 饼图的无分类行与流水列表 category=-1 过滤（server）、前端
 # showCategoryDetail 的下钻特判（ledger.js）共用同一名字，三处不漂移
 UNCATEGORIZED_NAME = "未分类"
 
 def stats_category_range(conn: sqlite3.Connection, ledger_id: int, dfrom: str, dto: str,
-                         flow_type: str = "expense") -> list[dict]:
+                         flow_type: str = "expense", user: int = 0) -> list[dict]:
     """分类聚合（饼图数据源）。expense 按净额。
     LEFT JOIN：无分类（前端「未分类」选项）/分类被删的行归「未分类」桶——与
     summary/calendar 的口径对齐；此前 INNER JOIN 会让这些行从饼图静默消失，
     汇总条支出 > 饼图加总对不上账。退款按 o.category_id 一条 GROUP BY 取回
     （旧版逐分类 _refund_sum 的 N+1 在大库上拖慢统计页/AI 查账/导出三处高频路径）。"""
+    ufrag, uargs = user_frag(user, "t.tags")
     rows = conn.execute(
-        """SELECT c.id, c.name, COALESCE(c2.name,'') AS parent,
+        f"""SELECT c.id, c.name, COALESCE(c2.name,'') AS parent,
               SUM(t.amount) AS gross
               FROM transactions t LEFT JOIN categories c ON t.category_id=c.id
               LEFT JOIN categories c2 ON c.parent_id=c2.id
-              WHERE t.ledger_id=:lid AND t.type=:ft AND t.date>=:dfrom AND t.date<:dto
+              WHERE t.ledger_id=? AND t.type=? AND t.date>=? AND t.date<?{ufrag}
               GROUP BY c.id""",
-        {"lid": ledger_id, "ft": flow_type, "dfrom": dfrom, "dto": dto}).fetchall()
+        (ledger_id, flow_type, dfrom, dto, *uargs)).fetchall()
     refund_by_cat: dict = {}
     if flow_type == "expense":
+        ufrag, uargs = user_frag(user, "o.tags")
         for r in conn.execute(
                 f"SELECT o.category_id AS cid, COALESCE(SUM(r.amount),0) AS amt {_REFUND_JOIN} "
-                "WHERE o.ledger_id=? AND o.date>=? AND o.date<? "
-                "GROUP BY o.category_id", (ledger_id, dfrom, dto)):
+                f"WHERE o.ledger_id=? AND o.date>=? AND o.date<?{ufrag} "
+                "GROUP BY o.category_id", (ledger_id, dfrom, dto, *uargs)):
             refund_by_cat[r["cid"]] = r["amt"]
     out = []
     for r in rows:
@@ -654,21 +698,24 @@ def stats_category_range(conn: sqlite3.Connection, ledger_id: int, dfrom: str, d
     return sorted(top.values(), key=lambda x: -x["net"])
 
 def _stats_by_period(conn: sqlite3.Connection, ledger_id: int, span: int,
-                     dfrom: str = "", dto: str = "") -> list[dict]:
+                     dfrom: str = "", dto: str = "", user: int = 0) -> list[dict]:
     """按月(span=7)/按年(span=4)聚合：毛额/收入一条 GROUP BY，退款一条 GROUP BY
     （归因原消费日、按同一分段键分组；月中起止的段裁剪由 WHERE 天然完成——
     此前逐段 _refund_sum 的 N+1，12 个月趋势就是 1+12 次查询）。"""
     where = " AND t.date>=? AND t.date<?" if dfrom else ""
+    bounds = [dfrom, dto] if dfrom else []
+    ufrag, uargs = user_frag(user, "t.tags")
     rows = conn.execute(
         f"""SELECT substr(t.date,1,{span}) AS p,
               SUM(CASE WHEN t.type='expense' THEN t.amount ELSE 0 END) AS gross,
               SUM(CASE WHEN t.type='income' THEN t.amount ELSE 0 END) AS income
-              FROM transactions t WHERE t.ledger_id=?{where} GROUP BY p ORDER BY p""",
-        (ledger_id, *([dfrom, dto] if dfrom else ()))).fetchall()
+              FROM transactions t WHERE t.ledger_id=?{where}{ufrag} GROUP BY p ORDER BY p""",
+        (ledger_id, *bounds, *uargs)).fetchall()
+    ufrag, uargs = user_frag(user, "o.tags")
     refunds = {r["p"]: r["amt"] for r in conn.execute(
         f"SELECT substr(o.date,1,{span}) AS p, SUM(r.amount) AS amt {_REFUND_JOIN} "
-        f"WHERE o.ledger_id=?{' AND o.date>=? AND o.date<?' if dfrom else ''} GROUP BY p",
-        (ledger_id, *([dfrom, dto] if dfrom else ())))}
+        f"WHERE o.ledger_id=?{' AND o.date>=? AND o.date<?' if dfrom else ''}{ufrag} GROUP BY p",
+        (ledger_id, *bounds, *uargs))}
     out = []
     for r in rows:
         if not re.fullmatch(r"\d{4}-\d{2}" if span == 7 else r"\d{4}", r["p"] or ""):
@@ -678,12 +725,13 @@ def _stats_by_period(conn: sqlite3.Connection, ledger_id: int, span: int,
                     "income": r["income"], "net": r["gross"] - refund})
     return out
 
-def stats_trend(conn: sqlite3.Connection, ledger_id: int, dfrom: str, dto: str) -> list[dict]:
-    return _stats_by_period(conn, ledger_id, 7, dfrom, dto)
+def stats_trend(conn: sqlite3.Connection, ledger_id: int, dfrom: str, dto: str,
+                user: int = 0) -> list[dict]:
+    return _stats_by_period(conn, ledger_id, 7, dfrom, dto, user)
 
-def stats_yearly(conn: sqlite3.Connection, ledger_id: int) -> list[dict]:
+def stats_yearly(conn: sqlite3.Connection, ledger_id: int, user: int = 0) -> list[dict]:
     """全部数据按年聚合：{year, gross, income, net}。"""
-    return _stats_by_period(conn, ledger_id, 4)
+    return _stats_by_period(conn, ledger_id, 4, user=user)
 
 def jx(col: str, path: str = "$.attribution") -> str:
     """tags 安全取值 SQL 片段（单点）：库中若混入非法 JSON 文本（手改库/归一前的历史
@@ -692,7 +740,8 @@ def jx(col: str, path: str = "$.attribution") -> str:
     tags 为 NULL 时 json_valid 返回 NULL 同样短路，行为与裸 json_extract 一致。"""
     return f"CASE WHEN json_valid({col}) THEN json_extract({col},'{path}') END"
 
-def attribution_rows(conn: sqlite3.Connection, ledger_id: int, dfrom: str, dto: str) -> list[dict]:
+def attribution_rows(conn: sqlite3.Connection, ledger_id: int, dfrom: str, dto: str,
+                     user: int = 0) -> list[dict]:
     """归属汇总：先按统计键、再按归属分组两级聚合（统计页 /api/stats/attribution、
     导出 xlsx 归属 sheet、AI 对话查账 kind=attribution 三方共用，唯一实现防口径漂移）。
     有组的归属并成一行（person=组名，members=成员明细），无组按统计键单列；
@@ -703,6 +752,7 @@ def attribution_rows(conn: sqlite3.Connection, ledger_id: int, dfrom: str, dto: 
     _attr = jx("t.tags")
     _person = (f"{_attr} || "
                f"CASE WHEN {_PLAT}='' THEN '' ELSE '·' || {_PLAT} END")
+    ufrag, uargs = user_frag(user, "t.tags")
     sql = (f"SELECT COALESCE(g.id, g2.id) AS gid, COALESCE(g.name, g2.name) AS group_name, "
            f"{_person} AS person, COUNT(*) AS cnt, "
            "SUM(CASE WHEN t.type='expense' THEN t.amount ELSE 0 END) AS expense, "
@@ -714,14 +764,14 @@ def attribution_rows(conn: sqlite3.Connection, ledger_id: int, dfrom: str, dto: 
            "LEFT JOIN attribution_groups g ON g.id=a.group_id "
            "LEFT JOIN attribution_groups g2 ON g2.ledger_id=t.ledger_id "
            f"AND g2.name={_attr} "
-           "WHERE t.ledger_id=:lid AND t.type IN ('expense','income') "
-           "AND t.date>=:dfrom AND t.date<:dto "
+           "WHERE t.ledger_id=? AND t.type IN ('expense','income') "
+           f"AND t.date>=? AND t.date<?{ufrag} "
            f"AND {_attr} IS NOT NULL "
            f"AND TRIM({_attr})!='' "
            "GROUP BY g.id, person")
     groups: dict[int, dict] = {}
     plain: list[dict] = []
-    for r in conn.execute(sql, {"lid": ledger_id, "dfrom": dfrom, "dto": dto}):
+    for r in conn.execute(sql, (ledger_id, dfrom, dto, *uargs)):
         row = {"person": r["person"], "cnt": r["cnt"], "expense": r["expense"], "income": r["income"]}
         if r["gid"] is None:
             row["group"] = False
@@ -774,7 +824,7 @@ def excl_to_incl(dto: str, default: str | None = None) -> str:
 
 def range_months(dfrom: str, dto: str) -> int:
     """区间覆盖的自然月数（首尾各算一个月；dfrom 含端、dto 排他上界）：预算折算
-    「区间预算=月预算×月数」的月数单源——AI 查账 _budget_tool 与设置页账户/预算行
+    「区间预算=月预算×月数」的月数单源——AI 查账 _budget_tool 与账户页的预算卡
     共用，此前前后端各实现一遍、靠注释互相同步。"""
     end = datetime.strptime((dto or "")[:10], "%Y-%m-%d") - timedelta(days=1)   # 含端末日
     return (end.year * 12 + end.month) - (int(dfrom[:4]) * 12 + int(dfrom[5:7])) + 1
@@ -798,7 +848,7 @@ def stats_renqing(conn: sqlite3.Connection, ledger_id: int,
     return [{**dict(r), "balance": r["given"] - r["received"]} for r in rows]
 
 def account_spend_map(conn: sqlite3.Connection, ledger_id: int,
-                      dfrom: str = "", dto: str = "") -> dict:
+                      dfrom: str = "", dto: str = "", user: int = 0) -> dict:
     """每账户 (毛支出, 退款) 金额（分）：expense 记在付款账户 account_id 上、按自身日期；
     退款冲减记在**原消费的付款账户**、按原消费日期——与 summary/calendar/category/trend 的
     「退款归因原消费」同口径（此前记在退款落账账户/退款日期：跨账户退款会让原付款账户虚高、
@@ -807,17 +857,19 @@ def account_spend_map(conn: sqlite3.Connection, ledger_id: int,
     dfrom 含端、dto 排他上界，空串不限。"""
     efrag, ebounds = opt_bounds(dfrom, dto, "date")
     rfrag, rbounds = opt_bounds(dfrom, dto, "o.date")
+    ufrag, uargs = user_frag(user)
     out: dict = {}
     for a, amt in conn.execute(
             "SELECT account_id, amount FROM transactions "
-            f"WHERE ledger_id=? AND type='expense'{efrag}",
-            (ledger_id, *ebounds)):
+            f"WHERE ledger_id=? AND type='expense'{efrag}{ufrag}",
+            (ledger_id, *ebounds, *uargs)):
         g, r = out.get(a, (0, 0))
         out[a] = (g + amt, r)
+    ufrag, uargs = user_frag(user, "o.tags")
     for a, amt in conn.execute(
             f"SELECT COALESCE(o.account_id, r.account_id), r.amount {_REFUND_JOIN} "
-            f"WHERE o.ledger_id=?{rfrag}",
-            (ledger_id, *rbounds)):
+            f"WHERE o.ledger_id=?{rfrag}{ufrag}",
+            (ledger_id, *rbounds, *uargs)):
         g, rr = out.get(a, (0, 0))
         out[a] = (g, rr + amt)
     return out

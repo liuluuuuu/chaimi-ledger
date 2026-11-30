@@ -43,6 +43,10 @@ async function aiConfigured(){
   catch(e){ console.warn("配置读取失败，按已配置放行", e); return true; }
 }
 const lid = () => +$("#ledgerSel").value || 1;
+/* 只读账本（所有者共享时选了「只读」，账本列表里 ro=true）：写入口整体收起。body 上的 data-ro 由
+   loadAll/syncLedgers 跟着账本列表打（所有者改权限后服务端推进账本列表代数，对方页面随即跟上），
+   样式在 views.css「只读账本」一节；记账弹窗在 txOpen 再拦一道 */
+const isRo = () => !!ledgersCache.find(x => x.id === lid())?.ro;
 const TYPE_CN = {expense:"支出", income:"收入", transfer:"转账"};
 const TX_SUB_DEFAULT = "账户转账";   // 转账兜底子类单点（与后端 db.DEFAULT_TRANSFER_SUB 同值；import.js/ai.js 展示共用这里，不再各抄一份）
 const TX_TYPES = [{v:"expense",t:"支出"},{v:"income",t:"收入"}];
@@ -80,7 +84,7 @@ function loadChart(){   // Chart.js 按需加载：只有统计页与 AI 图表�
   if(!_chartLoading){
     _chartLoading = new Promise((res, rej)=>{
       const s = document.createElement("script");
-      s.src = "static/chart.umd.min.js";   // /static 路由 no-cache，升级后必取新文件
+      s.src = "static/chart.umd.min.js?v=" + (window.CHAIMI_AV || "");   // 脚本动态插入不经 HTML 扫描，自己带上资源令牌（_page 注入）
       s.onload = res;
       s.onerror = ()=>{ _chartLoading = null; rej(new Error("图表组件加载失败")); };
       document.head.appendChild(s);
@@ -179,20 +183,15 @@ function toggleSidebar(){
 }
 /* 主题三态（浅色/深色/自动·含飞牛宿主跟随）在 static/theme.js（ESM，本文件之后执行）：
    toggleTheme 挂在 window，侧栏按钮 onclick 直调；dropCharts 由其在明暗翻转时调用 */
-let _scopeHome = null;   // 顶栏选择器的原位父节点（首次 moveScopeBar 时记录，供搬回）
-function moveScopeBar(p){
-
-  const has = ["list","cal","stats","settings"].includes(p);
+function showScopeBar(p){
+  // 顶栏范围条只在原位显隐（list/cal/stats/acc 四页可见），不搬动；右侧的「按用户筛选」跟着它
   const bar = document.getElementById("scopeBar");
-  if(bar){
-    if(!_scopeHome) _scopeHome = bar.parentNode;
-    const slot = document.getElementById("accScopeSlot");
-    const target = (p === "settings" && slot) ? slot : _scopeHome;
-    if(bar.parentNode !== target) target.appendChild(bar);
-    bar.style.display = has ? "flex" : "none";
-  }
-  _scopeHasCustom = (p === "list" || p === "stats");
-  if((p === "cal" || p === "settings") && appScope() === "custom") setScope("month");
+  const show = ["list","cal","stats","acc"].includes(p);
+  if(bar) bar.style.display = show ? "flex" : "none";
+  $("#appUser").style.display = show ? "" : "none";
+  _scopeHasCustom = (p === "list" || p === "stats" || p === "acc");
+  if(p === "cal" && appScope() === "custom") setScope("month");   // 日历页只按月/年看，自定义归位月
+  if(show) syncScopeChips();   // 显隐后重估：条藏着时量不到宽度，从 AI 页切回来「可滚」提示是旧的
 }
 
 let _navStack = [];    // 页面栈：元素=页名（loadAll 时推入初始页）；空 = 初始帧已弹尽（再按物理键=退出）
@@ -231,7 +230,8 @@ function navTopModal(){
   const pw = $(".ai-plus-wrap");
   if(pw && pw.classList.contains("open")) return () => pw.classList.remove("open");
   const t = $("#tab-ai");
-  if(t.classList.contains("chat-on")) return () => t.classList.remove("chat-on");
+  // 退回工作台：滚动容器从消息区换回 .ai-desk，汇总条按它的滚动位重新对齐
+  if(t.classList.contains("chat-on")) return () => { t.classList.remove("chat-on"); sumbarCollapseSync(); };
   return null;
 }
 window.addEventListener("popstate", e => {
@@ -282,7 +282,7 @@ function applyPageState(p){
   document.body.dataset.page = p;
   document.querySelectorAll(".page").forEach(x=>x.classList.toggle("on", x.id==="tab-"+p));
   document.querySelectorAll(".sidebar .nav-item[data-p]").forEach(b=>b.classList.toggle("on", b.dataset.p===p));
-  moveScopeBar(p);
+  showScopeBar(p);
 }
 function showPage(p){
   if(_navSkip) _navSkip = false;                                  // popstate 恢复调用：历史已 pop，不再 push
@@ -292,13 +292,13 @@ function showPage(p){
   // 离开 AI 页收起对话态与「+」菜单
   if(p!=="ai"){ $("#tab-ai").classList.remove("chat-on"); const pw=$(".ai-plus-wrap"); if(pw) pw.classList.remove("open"); }
   if(p!=="list" && txSelMode) txSelExit();
-  sumbarCollapseReset();   // 页切复位汇总收起态（gsum 全页共享）；下方按保留滚动位对齐
-  sumbarCollapseApply();
+  sumbarCollapseSync();   // 页切：汇总条（gsum 全页共享）按新页保留的滚动位重新对齐
   if(p==="list") { loadTx(); loadSumbarList(); }
   if(p==="renqing") loadRenqing();
   if(p==="cal"||p==="stats") refreshStats();
   if(p==="io") { loadBatches(); expInitRange(); }
   if(p==="ai"){ loadSumbarAi(); aiToday(); }
+  if(p==="acc") accLoad();
   if(p==="settings") stLoad();
   // 离开设置页：机器人扫码轮询与二维码倒计时只属于设置页场景——清定时器并把二维码框
   // 一并收起（只停轮询不收框，回来时框挂着冻结的倒计时、轮询死亡且无人恢复）。
@@ -320,8 +320,8 @@ document.querySelectorAll(".sidebar .nav-item[data-p]").forEach(b=>b.onclick=()=
 });
 
 /* ===== 数据加载 ===== */
-const ledgerOptions = (ls, sel) => ls.map(l=>   // 账本下拉 option（顶栏/共享标记；有图标时图标与名字间自动空格；mine=false=别人共享来的）
-  `<option value="${l.id}"${sel && l.id===sel ? " selected" : ""}>${l.icon ? esc(l.icon)+" " : ""}${esc(l.name)}${l.mine===false ? "（共享）" : ""}</option>`).join("");
+const ledgerOptions = (ls, sel) => ls.map(l=>   // 账本下拉 option（顶栏/机器人绑定；有图标时图标与名字间自动空格；mine=false=别人共享来的，ro=只读）
+  `<option value="${l.id}"${sel && l.id===sel ? " selected" : ""}>${l.icon ? esc(l.icon)+" " : ""}${esc(l.name)}${l.ro ? "（只读）" : l.mine===false ? "（共享）" : ""}</option>`).join("");
 const _loadAllGen = makeSeq();   // loadAll 自己的世代序号：快速连切账本时（change 事件/建删账本/
                                  // 恢复备份多入口并发），慢的旧 loadAll 不得覆盖新的选择器/月份/预算框——
                                  // 这里不能用 ledgerScope（#ledgerSel 的值正是被 loadAll 改写的，
@@ -335,18 +335,19 @@ async function loadAll(selectId){
                                // 会跳过跨账本行，但工具条仍显示旧账本「已选 N 笔」误导操作）
   const ls = await getLedgers(true);   // 强制刷新：账本切换/增删入口都走这里，缓存随之换血
   if(!_loadAllGen.isCurrent(gen)) return;
-  // 设备记忆里的账本（Cookie，见 shared-lite.js）：整页重载后 select 为空须避免回落第一个账本
-  let keep = selectId || +$("#ledgerSel").value || 0;
-  if(!keep) keep = +ckGet("chaimi_ledger") || 0;
+  // 设备记忆里的账本（本机存储为主，见 shared-lite.js 的 memGet）：整页重载后 select 为空须避免回落第一个账本
+  const keep = selectId || +$("#ledgerSel").value || memGet(LEDGER_CK);
   $("#ledgerSel").innerHTML = ledgerOptions(ls, keep);
   if(!ls.length){ location.replace("static/home.html"); return; }   // 无账本（新飞牛用户/全新安装）→ home 页建账本，不再停在空白应用
   if(keep && ls.some(l=>l.id===+keep)) $("#ledgerSel").value = keep;
-  ckSet("chaimi_ledger", lid());   // 记住当前账本（被删/失效时下次自然回落）
+  memSet(LEDGER_CK, lid());   // 记住当前账本（被删/失效时下次自然回落）
+  document.body.toggleAttribute("data-ro", isRo());   // 只读账本：写入口收起
   // 月份选择器先归位本月再并发取数：refreshStats/loadSumbarList/loadTx 都经
   // dtGet(#monthSel)||thisMonth() 回退取月，若先取数后复位，切账本时会按用户上月
   // 选的月份拉数据、选择器却显示本月（数据与选择器不一致）。dtSet 只写值不派发
   // change（不触发 onTimeChange），不会引发二次加载
   dtSet($("#monthSel"), thisMonth());
+  setUserFilter(0);   // 记账用户随账本变，按用户筛选归位「全部用户」——须在并发取数之前，否则列表带着旧账本的用户 id 去查
   // 刷新恢复上次停留页：在并发取数**之前**落地（applyPageState 只操作 DOM class，
   // 不依赖任何数据）——refreshStats 等渲染器的「页面可见性」门控此后都能命中，
   // 不再需要取数后按页补拉（此前 stats 页为此专门在尾部再发一次请求）
@@ -359,10 +360,11 @@ async function loadAll(selectId){
   if(!_loadAllGen.isCurrent(gen)) return;   // 子加载器各有守卫（数据不脏），这里只挡同步写的三个控件
   await fillYearSel();
   syncScopeChips();
-  $("#bdg_amt").value = ""; bdgDirty = false;   // 切账本：预算框退出编辑态，stAccs 按新账本回填（未手改才回填，防覆盖输入）
+  $("#bdg_amt").value = ""; bdgDirty = false;   // 切账本：预算框退出编辑态，accLoad 按新账本回填（未手改才回填，防覆盖输入）
   // 停留页随新账本重拉（showPage 只在进页时触发；settings/renqing/io 的表不在上面的
   // 并发取数里，stats 的 refreshStats 已在并发取数中按落地后的页面态渲染）
   { const _p = document.body.dataset.page;
+    if(_p === "acc") accLoad();
     if(_p === "settings") stLoad();
     if(_p === "renqing") loadRenqing();
     if(_p === "io") loadBatches(); }
@@ -374,16 +376,18 @@ async function loadAll(selectId){
     history.pushState({chaimiNav: document.body.dataset.page}, "");
   }
 }
-/* 账本列表同步（lrev 长轮询唤醒：他人共享给我/移除共享/建删改账本）：
+/* 账本列表同步（lrev 长轮询唤醒：他人共享给我/移除共享/改我的权限/建删改账本/有新用户打开应用）：
    重拉列表刷新下拉；当前账本已不在列表（被移除/被删）→ home 页自愈回落，
    不再对着已失权的账本空转 403。幂等，无变化时只是重渲染下拉。 */
 async function syncLedgers(){
   try{
-    const ls = await getLedgers(true);
     const sel = $("#ledgerSel");
-    const cur = +sel.value || 0;
+    if(!sel.value) return;   // 下拉还没建出来（首屏加载中）：没有可同步的，也不能按「账本没了」处理
+    const ls = await getLedgers(true), cur = +sel.value || 0;
     if(!ls.length || !ls.some(l=>l.id===cur)){ location.replace("static/home.html"); return; }
     sel.innerHTML = ledgerOptions(ls, cur);
+    document.body.toggleAttribute("data-ro", isRo());   // 所有者刚改了我的权限：写入口跟着收起或放开
+    if($("#shareMask").style.display === "flex") shareRefresh();   // 共享窗口开着：成员和「打开过应用的用户」重拉（有新用户打开应用时名单会变）
   }catch(e){ console.warn("账本列表同步失败", e); }   // 下拉可能停在旧列表，留痕便于排查
 }
 /* 以下全局加载按「账本身份」守卫（ledgerScope 单源；loadTx 那类是序号守卫，但这些函数
@@ -444,6 +448,7 @@ function setAttrState(ats, gs){   // 归属下拉/解析状态（loadAttrs 与�
   attrGroupNames = gs.map(g=>g.name);
   raw2group = {};
   ats.forEach(a=>{ if(a.group_id && a.group_name) raw2group[a.name] = a.group_name; });
+  setUserFilter(curUserFilter);   // 按用户筛选跟着用户清单校准：选中的用户被删归位全部，改名刷新回显
   restoreCurUser();   // 用户清单变化后校准当前用户（被删则回落第一个）并刷新顶栏问候
 }
 
@@ -451,18 +456,33 @@ let curUserId = 0;
 function curUser(){ return attrGroups.find(g=>g.id===curUserId) || null; }
 function setCurUser(id){
   curUserId = id;
-  if(id) ckSet("chaimi_user_"+lid(), id);   // 0=无选择，不落盘（与「没记过」同义）
+  if(id) memSet(userCk(lid(), ME.uid), id);   // 0=无选择，不落盘（与「没记过」同义）；localStorage 主 + Cookie 辅（见 shared-lite）
   renderGreet();
 }
 function restoreCurUser(){
-  const saved = +ckGet("chaimi_user_"+lid()) || 0;
+  const saved = memGet(userCk(lid(), ME.uid));
   // 同名组兜底（多用户：被共享者默认归属自己，同名归属组由共享时自动创建）也走
   // setCurUser 落盘——只改内存不写记忆的话，切到无记忆账本的设备每次冷启动都还得再点一次用户
   const same = ME.username ? attrGroups.find(g=>g.name===ME.username) : null;
-  setCurUser(attrGroups.some(g=>g.id===saved) ? saved : (same ? same.id : 0));
+  const hit = attrGroups.some(g=>g.id===saved);
+  setCurUser(hit ? saved : (same ? same.id : 0));
+  // 恢复信标（sendBeacon：无用户时紧接着跳 home，普通 fetch 会被跳转掐断）：
+  // 恢复结果进服务端日志，与选人信标对读，真机上「选了谁 vs 实际进了谁」可查
+  // （src: mem=记忆命中 same=同名兜底 none=无用户）
+  try{ navigator.sendBeacon(`api/user-memory?ledger=${lid()}&user=${curUserId}` +
+    `&via=restore&src=${hit ? "mem" : (same ? "same" : "none")}`); }catch(_){}
   if(curUserId) gateLift();   // 闸门放行：渐隐揭掉启动画面（无记录时不经过=画面盖着直到跳 home）
   userGateOpen();
 }
+/* 页面重新可见/获得焦点时校准当前用户：桌面端可能复用未重载的旧页面（另一窗口切过
+   用户后，旧页面仍停在之前的用户），多标签同开同理——记忆变了就跟上。restoreCurUser
+   自带有效性校验，记忆无效/没变时是幂等空转 */
+for(const ev of ["visibilitychange", "focus"])
+  document.addEventListener(ev, () => {
+    if(document.hidden) return;
+    const saved = memGet(userCk(lid(), ME.uid));
+    if(saved && saved !== curUserId) restoreCurUser();
+  });
 function greetWord(){ const h = new Date().getHours();
   return h<5?"夜深了":h<9?"早上好":h<12?"上午好":h<14?"中午好":h<18?"下午好":"晚上好"; }
 function renderGreet(){
@@ -474,11 +494,13 @@ function renderGreet(){
   }
 }
 function goUserHome(){
-  location.replace("static/home.html?ledger=" + lid() + "&pick=1");   // pick=1：显式选人，跳过 home 自动进入（否则又被弹回原用户）；replace：回退键不回选择页
+  // pick=1：显式选人，跳过 home 自动进入（否则又被弹回原用户）；replace：回退键不回选择页；
+  // _v=资源令牌：home 的 URL 随构建变，防缓存层扣下旧选人页（旧页引旧 JS，新旧混跑）
+  location.replace("static/home.html?ledger=" + lid() + "&pick=1&_v=" + (window.CHAIMI_AV || ""));
 }
 function userGateOpen(){
   if(curUser()) return;
-  location.replace("static/home.html?ledger=" + lid());   // 走 /static 路径（网关已验证可路由）；replace：回退键不回登录页
+  location.replace("static/home.html?ledger=" + lid() + "&_v=" + (window.CHAIMI_AV || ""));   // 走 /static 路径（网关已验证可路由）；replace：回退键不回登录页
 }
 async function loadAttrs(){
   const sc = ledgerScope();   // 发请求时的账本身份：await 期间切账本，响应不得进全局（见 loadCats 注释）
@@ -626,6 +648,7 @@ const _txModalGen = makeSeq();   // 记账弹窗世代（txOpen 开启、txClose
                                  // editRcpUpload 等慢异步回来时弹窗可能已关（旧图成孤儿）
                                  // 或已换另一笔（小票挂错行），过代响应一律作废
 function txOpen(mode, opts){   // 打开统一记账弹窗
+  if(isRo()) return msg("这本账是只读的，不能记账或修改", false);   // 手动记一笔、日历记一笔、点流水编辑都从这里进
   opts = opts || {};
   _txModalGen.next();   // 新一代弹窗：作废在途的弹窗级异步（editRcpUpload 等，见其守卫）
   txMode = mode;
@@ -716,7 +739,8 @@ function afterTxWrite(){   // 记账成功后统一刷新各页数据
   loadTx(); loadPendingBadge(); refreshStats(); loadSumbarAi(); loadSumbarList(); loadRenqing(); aiToday();
   loadCats(); loadAccs(); loadAttrs();   // 下拉/弹窗/顶栏的全局数据源（记一笔分类、编辑弹窗账户、用户切换器）——任何端改设置后各端同步
   if(document.body.dataset.page === "io") loadBatches();   // 停在导入页时，远端导入/撤销也同步批次表
-  if(document.body.dataset.page === "settings"){ loadCatMgr(); stAccs(); stAttrs(); loadLedgers(); }   // 停在设置页时，共享对方改分类/账户/用户/预算同步各表
+  if(document.body.dataset.page === "acc") accLoad();   // 停在账户页时，他端改账户/预算同步进度区与列表
+  if(document.body.dataset.page === "settings"){ loadCatMgr(); stAttrs(); loadLedgers(); }   // 停在设置页时，共享对方改分类/用户/账本同步各表
 
   if($("#dayMask").classList.contains("on") && dayRefresh) dayRefresh();
 }
@@ -757,21 +781,21 @@ function editRcpSync(){   // 同步小票缩略图与「移除」按钮显隐
   img.src = p || ""; img.style.display = p ? "" : "none";
   $("#e_rcp_rm").style.display = p ? "" : "none";
 }
-/* 上传小票公共链路（记账弹窗 editRcpUpload 与 AI 页 aiReceipt 共用）：
-   客户端大小预检（后端同上限，免上传 20MB 后才被拒）→ POST /api/ai/receipt。
-   返回识别结果（含 receipt_path；失败为 {error}）；超限/网络错误抛 Error，UI 收尾由调用方自理 */
-async function uploadReceipt(file){
+/* 上传小票公共链路（记账弹窗 editRcpUpload 与 AI 页 aiReceipt 共用）：客户端大小预检
+   （后端同上限，免上传 20MB 后才被拒）。不传 url 走识别接口 /api/ai/receipt，返回识别结果
+   （含 receipt_path；识别不出为 {error}）；传 url 则只存图（编辑弹窗换图：只是改图片，不识别），
+   返回 {receipt_path}。超限/网络错误抛 Error，UI 收尾由调用方自理 */
+async function uploadReceipt(file, url){
   if(file.size > MAX_UPLOAD_B) throw new Error(`图片超过 ${MAX_UPLOAD_B/1048576}MB 上限`);
   const fd = new FormData(); fd.append("file", file);
-  return api(`/api/ai/receipt?ledger=${lid()}`, {method:"POST", body:fd});
+  return api(url || `/api/ai/receipt?ledger=${lid()}`, {method:"POST", body:fd});
 }
 async function editRcpUpload(){
   const f = $("#e_rcp_file").files[0]; if(!f) return;
   const gen = _txModalGen.now();
   try{
-    const r = await uploadReceipt(f);
+    const r = await uploadReceipt(f, "/api/receipts/upload");   // 只换图，不识别
     if(!_txModalGen.isCurrent(gen)) return;   // 上传期间弹窗被关/重开：响应作废
-    if(r.error){ msg(r.error, false); $("#e_rcp_file").value=""; return; }
     eRcp = r.receipt_path;
     $("#e_rcp_file").value="";   // 成功也清空（错误路径已清）：否则换回同一文件不触发 change
     editRcpSync();

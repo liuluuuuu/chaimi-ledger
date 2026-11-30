@@ -37,7 +37,7 @@ function _popHide(){
 document.addEventListener("click", e => {
   // 时 closest 恒为 null，误判「点在弹窗外」→ 弹窗闪关、箭头看起来点不动——直接放行
   if(e.target.isConnected === false) return;
-  if(!e.target.closest("#dtPop,#ddPop,#avPop") && !e.target.closest("input[onclick^='pickDate'],#appScope,#yearSel")) _popHide();
+  if(!e.target.closest("#dtPop,#ddPop,#avPop") && !e.target.closest("input[onclick^='pickDate'],#appScope,#appUser,#yearSel")) _popHide();
 });
 function pickDate(el, mode){
   const v0 = dtGet(el) || today();
@@ -106,6 +106,7 @@ function ddOpen(el, opts, cur){   // cur=选中值（缺省取 el.value）；显
 }
 function ddPick(el, v){   // appScope 直接走 setScope；其余（年份）写值并派发 change
   if(el.id === "appScope"){ setScope(v); return; }
+  if(el.id === "appUser"){ if(curUserFilter !== +v){ setUserFilter(+v); onTimeChange(); } return; }   // 换了人就按新用户重取一轮，同换范围
   dtSet(el, v);
   el.dispatchEvent(new Event("change"));
 }
@@ -114,6 +115,21 @@ function scopeDD(){
     ...["month", "year", "all"].map(v => ({v, t: SC_LABEL[v]})),   // 文案与 setScope 回显共用 SC_LABEL
     {v:"custom", t:SC_LABEL.custom, hidden: !_scopeHasCustom},
   ], curScopeVal);
+}
+/* 按用户筛选（范围条最右的下拉）：选中的记账用户，attrGroups 的 id；0=全部用户。
+   没选时框里显示「用户」（同「月」「年」是选项名），选了谁显示谁的名字 */
+let curUserFilter = 0;
+/* 范围条驱动的取数（流水、汇总条、统计、账户页、下钻明细）都走这里，按用户筛选带在地址上。
+   范围条不可见时不带：AI 对话里的图表是按全量查的，从那里下钻不跟随 */
+const scopeApi = path => api(path + (curUserFilter && document.getElementById("scopeBar").style.display !== "none" ? `&user=${curUserFilter}` : ""));
+function userDD(){ ddOpen($("#appUser"), [{v:0, t:"全部用户"}, ...attrGroups.map(g=>({v:g.id, t:g.name}))], curUserFilter); }
+function setUserFilter(id){   // 只改状态和回显，取数由调用方发起；id 不在清单里（被删了）按全部
+  const g = attrGroups.find(x=>x.id===id);
+  curUserFilter = g ? id : 0;
+  const el = $("#appUser");
+  el.value = g ? g.name : "用户";
+  el.title = g ? g.name : "按用户筛选";   // 名字被截成省略号时，悬停能看到全名
+  el.classList.toggle("on", g);
 }
 function yearDD(){ ddOpen($("#yearSel"), _yearOpts); }
 
@@ -150,7 +166,7 @@ function onTimeChange(){
   loadTx();
   loadSumbarList();
   refreshStats();
-  if(document.body.dataset.page === "settings") stAccs();
+  if(document.body.dataset.page === "acc") accLoad();   // 账户页消费金额/预算进度跟随范围
 }
 function curStatRange(){
   const sc = appScope();
@@ -213,9 +229,9 @@ async function loadSumbarList(){
   const seq = sumbarGen.next();
   try{
     const range = curStatRange();
-    const s = appScope() === "month"
-      ? await api(`/api/stats/summary?ledger=${lid()}&month=${dtGet($("#monthSel")) || thisMonth()}`)
-      : await api(`/api/stats/range?ledger=${lid()}&from=${range.from}&to=${encodeURIComponent(rangeDto(range))}`);
+    const s = await scopeApi(appScope() === "month"
+      ? `/api/stats/summary?ledger=${lid()}&month=${dtGet($("#monthSel")) || thisMonth()}`
+      : `/api/stats/range?ledger=${lid()}&from=${range.from}&to=${encodeURIComponent(rangeDto(range))}`);
     if(!sumbarGen.isCurrent(seq)) return;
     renderSumbar("list", s, range);
   }catch(e){ console.warn("汇总条加载失败", e); }
@@ -242,33 +258,23 @@ function sumbarDetail(page, kind){
 }
 
 async function fetchStatsBundle(sc, m){
-  // 并发拉统计四件套（汇总/支出分类/收入分类/趋势）
-  if(sc === "month"){
-    const [s, cats, catsInc, trend] = await Promise.all([
-      api(`/api/stats/summary?ledger=${lid()}&month=${m}`),
-      api(`/api/stats/category?ledger=${lid()}&month=${m}`),
-      api(`/api/stats/category?ledger=${lid()}&month=${m}&type=income`),
-      api(`/api/stats/monthly?ledger=${lid()}&year=${m.slice(0,4)}`)]);
-    return {s, cats, catsInc, trend, trendIsYearly: false};
-  }
-  // 自定义区间末端含当天（rangeDto 转次日排他上界，后端按 date< 判定；与流水页同口径）
-  const q = `ledger=${lid()}&from=${statRange.from}&to=${encodeURIComponent(rangeDto(statRange))}`;
-  const [s, cats, catsInc, trend] = await Promise.all([
-    api(`/api/stats/range?${q}`),
-    api(`/api/stats/category-range?${q}`),
-    api(`/api/stats/category-range?${q}&type=income`),
-    sc==="year"
-      ? api(`/api/stats/monthly?ledger=${lid()}&year=${statRange.year}`)
-      : sc==="custom"
-        ? api(`/api/stats/trend?${q}`)
-        : api(`/api/stats/yearly?ledger=${lid()}`)]);
+  // 并发拉统计四件套（汇总/支出分类/收入分类/趋势）。range 系列：自定义区间末端含当天
+  //（rangeDto 转次日排他上界，后端按 date< 判定；与流水页同口径）
+  const L = `ledger=${lid()}`, r = `from=${statRange.from}&to=${encodeURIComponent(rangeDto(statRange))}`;
+  const paths = sc === "month"
+    ? [`/api/stats/summary?${L}&month=${m}`, `/api/stats/category?${L}&month=${m}`,
+       `/api/stats/category?${L}&month=${m}&type=income`, `/api/stats/monthly?${L}&year=${m.slice(0,4)}`]
+    : [`/api/stats/range?${L}&${r}`, `/api/stats/category-range?${L}&${r}`, `/api/stats/category-range?${L}&${r}&type=income`,
+       sc==="year" ? `/api/stats/monthly?${L}&year=${statRange.year}`
+         : sc==="custom" ? `/api/stats/trend?${L}&${r}` : `/api/stats/yearly?${L}`];
+  const [s, cats, catsInc, trend] = await Promise.all(paths.map(scopeApi));
   return {s, cats, catsInc, trend, trendIsYearly: sc === "all"};
 }
 
 async function renderMonthCalendar(m, isFresh){
   // 月历网格：前后月补格 + 热度底色 + 当日标记（cal api 过期即不渲；isFresh 闭包由
   // refreshStats 绑定本次代数传入——跨函数传递的是「是否仍是最新一次」谓词而非裸 token）
-  const cal = await api(`/api/stats/calendar?ledger=${lid()}&month=${m}`);
+  const cal = await scopeApi(`/api/stats/calendar?ledger=${lid()}&month=${m}`);
   if(!isFresh()) return;
   $("#calTitle").textContent = ymLabel(m);   // 回填移到守卫后：迟到方不再写标题
   const [y,mo] = m.split("-").map(Number);
@@ -406,7 +412,7 @@ async function refreshStats(){
   // 口径与 range 系列相同（to 经 rangeDto 单源转排他上界）
   let attrs = [];
   try{
-    attrs = await api(`/api/stats/attribution?ledger=${lid()}&from=${statRange.from}&to=${encodeURIComponent(rangeDto(statRange))}`);
+    attrs = await scopeApi(`/api/stats/attribution?ledger=${lid()}&from=${statRange.from}&to=${encodeURIComponent(rangeDto(statRange))}`);
   }catch(e){ console.warn("归属统计加载失败，蝴蝶图将缺省", e); }
   if(!isFresh()) return;   // 归属请求也可能迟到：过期即不渲蝴蝶图/图例
   renderAttribution(attrs);
@@ -421,7 +427,7 @@ async function refreshStats(){
 }
 function chartColors(){
   const cs = getComputedStyle(document.body);
-  const isDark = document.body.dataset.theme === "dark";
+  const isDark = document.documentElement.dataset.theme === "dark";
   /* 深色模式调色板（环形图）：亮度再降一档，目标 35-45% lightness，深色底上完全不刺眼 */
   const palette = isDark
     ? ["#3E72A8","#7058A8","#42A06C","#A86048","#A85A78","#42A088","#98782C","#5E6474","#3E5E84","#3E7456","#7E5028","#7E4858"]
@@ -477,7 +483,7 @@ async function drawChart(id, type, labels, data, data2, onClick, legendId, opts)
     options:{responsive:!fixed, maintainAspectRatio:false, onClick: onClick||undefined,
       elements:{arc:{borderWidth: doughnutBorderWidth, hoverOffset: type==="doughnut" ? 4 : 0}},
       plugins:{legend:{display:false, labels:{color: fgC}},
-        tooltip:{backgroundColor: () => document.body.dataset.theme === "dark"
+        tooltip:{backgroundColor: () => document.documentElement.dataset.theme === "dark"
                    ? "rgba(20,28,45,.92)" : "rgba(255,255,255,.95)",
                  titleColor: () => getComputedStyle(document.body).getPropertyValue("--fg").trim() || "#0F172A",
                  bodyColor: fgC, borderColor: gridC, borderWidth:1, padding:8,

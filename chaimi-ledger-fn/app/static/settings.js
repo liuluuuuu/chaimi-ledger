@@ -24,7 +24,7 @@ function stAdminVis(){
 }
 function stLoad(){
   stAdminVis();
-  loadLedgers();loadCatMgr();stAccs();stAttrs();
+  loadLedgers();loadCatMgr();stAttrs();
   loadBotCfg();   // 机器人区块全员可见；账本下拉/成员表服务端按身份收口
   if(stIsAdmin()) { loadCfg();loadBks();loadBkCfg(); }   // /api/backups 等已 admin 门，非管理员不拉
 }
@@ -102,6 +102,11 @@ function llmModelsClose(){ $("#llmModelsMask").style.display="none"; }
 
 const LEDGER_CURS = Object.entries(CUR_INFO).map(([v, [t, s]]) => [v, `${t} ${s}`]);   // 币种下拉（CUR_INFO 单源，见 core.js）
 const lgMine = l => l.mine !== false;   // mine=false=别人共享来的（undefined=系统上下文/旧接口，视为自己）
+const PERM_CN = {rw: "读写", ro: "只读"};   // 共享权限：读写=可记账、导入、改设置；只读=只能看（后端 ledger_members.perm 同值）
+const permOpts = sel => Object.entries(PERM_CN).map(([v, t]) =>   // 权限下拉的 option（弹窗顶部的权限框与成员列表共用）
+  `<option value="${v}"${v === sel ? " selected" : ""}>${t}</option>`).join("");
+const uname = u => u.username || "uid " + u.uid;   // 飞牛用户的显示名（成员表、共享下拉、管理列表共用）
+$("#sharePermSel").innerHTML = permOpts();
 async function loadLedgers(){
   const ls = await getLedgers();
   // 共享按钮固定最右列（删除列在其左，单账本时删除列为空、共享仍贴右缘）；
@@ -118,7 +123,7 @@ async function loadLedgers(){
      <td class="lg-del">${ls.length>1 && lgMine(l) ? `<button class="btn danger" onclick="delLedger(${l.id})">删除</button>` : ""}</td>
      <td style="text-align:right">${lgMine(l)
         ? `<button class="btn btn-ghost" style="padding:4px 10px;font-size:12px" onclick="shareOpen(${l.id},'${qEsc(l.name)}')">共享</button>`
-        : `<span class="sub">共享给我</span>`}</td></tr>`).join("");
+        : `<span class="sub">共享给我${l.ro ? " · 只读" : ""}</span>`}</td></tr>`).join("");
   $("#lg_cur").innerHTML=LEDGER_CURS.map(([v,t])=>`<option value="${v}">${t}</option>`).join("");   // 新建行币种下拉（幂等填充）
 }
 
@@ -127,6 +132,8 @@ let _shareLid = 0;
 async function shareOpen(id, name){
   _shareLid = id;
   $("#shareTitle").textContent = `共享「${name}」`;
+  $("#sharePermSel").value = "rw";   // 每次打开回到默认的读写，「打开过应用的用户」也回到收起
+  $("#shareUsers").open = false;
   $("#shareMask").style.display = "flex";
   await shareRefresh();
 }
@@ -144,21 +151,40 @@ async function shareRefresh(){
     if(!shareGen.isCurrent(seq)) return;
     const ids = new Set(ms.map(m=>+m.uid));
     document.querySelector("#shareTable tbody").innerHTML = ms.map(m=>
-      `<tr><td>${esc(m.username || ("uid " + m.uid))}</td>
-       <td style="text-align:right"><button class="btn danger" style="padding:2px 10px;font-size:12px" onclick="shareDel(${m.uid})">移除</button></td></tr>`).join("")
-      || '<tr><td colspan="2" class="sub">尚未共享给任何人</td></tr>';
-    const cand = us.filter(u=>!ids.has(+u.uid) && +u.uid !== +ME.uid);
+      `<tr><td>${esc(uname(m))}</td>
+       <td><select onchange="sharePerm(${m.uid}, this.value)" title="权限">${permOpts(m.perm)}</select></td>
+       <td style="text-align:right"><button class="btn danger" onclick="shareDel(${m.uid})">移除</button></td></tr>`).join("")
+      || '<tr><td colspan="3" class="sub">尚未共享给任何人</td></tr>';
+    const others = us.filter(u=>+u.uid !== +ME.uid);   // 自己不进下拉、也不进下面的管理列表（自己每次打开都会重新落档，移除没有意义）
+    const cand = others.filter(u=>!ids.has(+u.uid));
     $("#shareUserSel").innerHTML = cand.length
-      ? cand.map(u=>`<option value="${u.uid}">${esc(u.username || ("uid "+u.uid))}${u.isadmin ? "（管理员）" : ""}</option>`).join("")
+      ? cand.map(u=>`<option value="${u.uid}">${esc(uname(u))}${u.isadmin ? "（管理员）" : ""}</option>`).join("")
       : `<option value="">（没有其他用户——让对方先打开一次柴米记账）</option>`;
+    // 「打开过应用的用户」这一栏只有管理员看得到
+    $("#shareUsers").style.display = ME.isadmin ? "" : "none";
+    document.querySelector("#shareUserTable tbody").innerHTML = others.map(u=>
+      `<tr><td>${esc(uname(u))}</td><td class="sub">${esc((u.last_seen || "").slice(0, 16))}</td>
+       <td style="text-align:right"><button class="btn danger" onclick="shareUserDel(${u.uid},'${qEsc(uname(u))}')">移除</button></td></tr>`).join("")
+      || '<tr><td colspan="3" class="sub">没有其他用户</td></tr>';
   }catch(e){ if(shareGen.isCurrent(seq)) msg(e.message, false); }   // 过期失败的 toast 不晚到
+}
+async function shareUserDel(uid, name){   // 管理员移除「打开过应用的用户」：服务端同时取消对方在各账本的共享
+  if(!await uiConfirm(`从用户列表移除「${name}」？这个账号在各账本的共享会一并取消。`, "移除")) return;
+  try{ await api(`/api/users/${uid}`, {method:"DELETE"}); }
+  catch(e){ return msg(e.message, false); }
+  msg(`已移除「${name}」`); shareRefresh();
 }
 async function shareAdd(){
   const v = +$("#shareUserSel").value || 0;
   if(!v) return msg("请选择要共享的用户", false);
-  try{ await apiSend(`/api/ledgers/${_shareLid}/members`,"PUT",{uid:v}); }
+  try{ await apiSend(`/api/ledgers/${_shareLid}/members`,"PUT",{uid:v, perm:$("#sharePermSel").value}); }
   catch(e){ return msg(e.message, false); }
   msg("已共享 ✅ 对方刷新应用即可看到"); shareRefresh();
+}
+async function sharePerm(uid, perm){   // 成员列表里改权限：服务端推进账本列表代数，对方页面随即按新权限收起或放开写入口
+  try{ await apiSend(`/api/ledgers/${_shareLid}/members`,"PUT",{uid, perm}); }
+  catch(e){ msg(e.message, false); return shareRefresh(); }   // 没改成：下拉拉回服务端的值
+  msg(`已改为${PERM_CN[perm]}，对方页面自动生效 ✅`);
 }
 async function shareDel(uid){
   if(!await uiConfirm("移除后对方将看不到这本账（已记的流水保留）？", "移除")) return;
@@ -187,75 +213,22 @@ async function delLedger(id){
   if(!await uiConfirm("删除账本将删除其全部流水，确定？", "删除"))return;
   const wasCur = id === lid();
   await api(`/api/ledgers/${id}`,{method:"DELETE"});
-  ckDel("chaimi_user_"+id);   // 被删账本的用户记忆随账本清理
+  memDel(userCk(id, ME.uid));   // 被删账本的用户记忆随账本清理（localStorage + Cookie，名按飞牛账号分仓）
   // 删的是当前账本 → 回用户选择页（home 拉账本列表自愈回落第一个；chaimi_ledger 失效由 loadAll/enter 写回纠正）
   if(wasCur){ location.replace("static/home.html"); return; }
   loadLedgers();loadAll();
 }
 
 /* 分类管理（loadCatMgr 与 catMgr/catNew 系列）已抽至 catmgr.js 共享模块，app 设置页与 home 抽屉复用 */
-function accScopeInfo(){
-  const sc = appScope();
-  if(sc === "all") return {from: "", to: "", label: "全部"};
-  const r = curStatRange();
-  // /api/accounts 后端按 date < to 排他：to 的翻译走 stats.js rangeDto 单源（排他界原样；
-  // 仅自定义区间的裸截止日转次日），否则截止日当天消费漏计。
-  // 预算折算的月数（net_expense/months）由服务端随区间一并下发（db.range_months 单源），
-  // 前端不再各算一份
-  return {from: r.from, to: rangeDto(r), label: ymLabel(r.label)};
-}
-
-/* mkEditToggle 定义在 shared-lite.js（settings 页与 catmgr 抽屉共用单源） */
-const accEdit = mkEditToggle("accEditBtn", () => stAccs());
-let accRows = [];   // stAccs 最近一次拉取的账户行（delAcc 弹确认框取名字/笔数用）
-let bdgDirty = false;   // 预算输入框被用户改过（input 置位）：他端改预算/切账本回填时不覆盖正在编辑的草稿
-$("#bdg_amt").oninput = () => { bdgDirty = true; };
-async function stAccs(){
-  const sc = ledgerScope();   // 账本身份守卫（ledgerScope 单源）：旧账本账户表的迟到响应不渲染
-  const r = accScopeInfo();
-  const resp = await api(`/api/accounts?ledger=${sc.id}` + (r.from ? `&from=${r.from}&to=${r.to}` : ""));
-  if(!sc.isCurrent()) return;
-  const as = resp.items;
-  accRows = as;
-  // 消费金额 = 所选范围净支出（支出 − 退款回账；收入/转账不计）
-  document.querySelector("#accTable tbody").innerHTML = as.map(a =>
-    `<tr><td>${esc(a.name)}</td><td class="num c-exp">${curSym()}${fmt(a.spend || 0)}</td>
-     ${accEdit.on ? `<td style="text-align:right"><button class="btn danger" onclick="delAcc(${a.id})">删</button></td>` : ""}</tr>`).join("") ||
-    '<tr><td colspan="3" class="sub">暂无账户</td></tr>';
-  const spendSum = as.reduce((s, a) => s + (a.spend || 0), 0);
-  $("#accTotal").textContent = `${r.label}消费合计 ${curSym()}${fmt(spendSum)}`;
-  // 区间净支出与预算折算月数由服务端随区间下发（net_expense 含未选账户支出；「全部」
-  // 范围不带区间参数、无此二者，按账户 spend 合计展示——口径差异见端点注释）
-  const cur = await curLedger();
-  if(!sc.isCurrent()) return;   // 账本行加载期间切了账本：旧账本的预算值不回填（下方全在写 DOM）
-  const hasBudget = !!(cur && cur.budget);
-  if(cur && !bdgDirty) $("#bdg_amt").value = cur.budget ? fmt(cur.budget) : "";   // 未编辑时跟随最新预算（含他端改动与清零），编辑中不覆盖
-  const spend = resp.net_expense !== undefined ? resp.net_expense : spendSum;
-  const months = resp.months || 0;
-  if(hasBudget && months){
-    const budget = cur.budget * months;
-    const pct = Math.round(spend / budget * 100);
-    const bLabel = months > 1 ? `预算(月预算×${months})` : "预算";   // 年范围折算值,标明口径防误读为未生效
-    $("#bdg_stat").innerHTML = `${r.label}已消费 <b style="color:${pct > 100 ? "var(--expense)" : "var(--fg)"}">${curSym()}${fmt(spend)}</b> / ${bLabel} ${curSym()}${fmt(budget)}（${pct}%${pct > 100 ? " 超支" : ""}）`;
-  }else{
-    $("#bdg_stat").innerHTML = `${r.label}消费合计 <b>${curSym()}${fmt(spend)}</b>${hasBudget ? "（「全部」范围不按预算折算）" : ""}`;
-  }
-}
-async function saveBudget(){
-  // 预算是账本级共享设置：独立端点，共享成员也可改（名称/币种仍 owner-only）
-  await apiSend(`/api/ledgers/${lid()}/budget`, "PUT",
-    {budget: toCents($("#bdg_amt").value)});
-  await getLedgers(true);   // 强刷缓存：不刷则 stAccs 仍读到旧预算,统计行不更新
-  bdgDirty = false;   // 已保存成最新值：回到跟随模式（他端后续改动/切账本可回填）
-  msg("预算已保存 ✅"); stAccs();
-}
+/* 账户与预算（原「账号和预算设置」卡片）已独立成一级页面，逻辑在 acc.js */
 const userEdit = mkEditToggle("userEditBtn", () => stAttrs());
 async function stAttrs(){   // 用户设置：拉取与状态解析走 loadAttrs 单源，此处只渲染两张表
   const [ats,gs]=await loadAttrs();
   const avHtml=g=>`<img src="${avatarUrl(g.avatar)}" style="width:30px;height:30px;border-radius:9px;vertical-align:middle">`;
+  const edit=userEdit.on && !isRo();   // 只读账本：之前点过「编辑」再切过来（按钮已隐藏），也不出改名/删除/头像
   document.querySelector("#attrGroupTable tbody").innerHTML=gs.map(g=>{
     const mems = g.members?g.members.split("、").map(m=>`<span class="attr-m">${esc(m)}</span>`).join(""):"—";
-    return userEdit.on
+    return edit
       ? `<tr><td colspan="3"><div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px">${avHtml(g)}<span style="white-space:nowrap">${esc(g.name)}</span><span class="sub" style="flex:1 1 100px;min-width:0;word-break:break-all">${mems}</span><span style="display:inline-flex;gap:6px;margin-left:auto"><button class="btn btn-ghost" onclick="event.stopPropagation();avatarDD(${g.id},this)">头像</button><button class="btn btn-ghost" onclick="renameAttrGroup(${g.id})">改名</button><button class="btn danger" onclick="delAttrGroup(${g.id})">删除</button></span></div></td></tr>`
       : `<tr><td style="vertical-align:middle;white-space:nowrap">${avHtml(g)}&nbsp;${esc(g.name)}</td><td class="sub" style="vertical-align:middle;word-break:break-all">${mems}</td></tr>`;
   }).join("");
@@ -263,7 +236,7 @@ async function stAttrs(){   // 用户设置：拉取与状态解析走 loadAttrs
     +gs.map(g=>`<option value="${g.id}"${v===g.id?" selected":""}>${esc(g.name)}</option>`).join("");
   document.querySelector("#attrMngTable tbody").innerHTML=ats.map(a=>
     `<tr><td style="vertical-align:middle">${esc(a.name)}</td>
-     <td><select onchange="setAttrGroup(${a.id},this.value)">${sel(a.group_id)}</select></td></tr>`).join("")
+     <td><select${isRo() ? " disabled" : ""} onchange="setAttrGroup(${a.id},this.value)">${sel(a.group_id)}</select></td></tr>`).join("")
     ||'<tr><td colspan="2" class="sub">暂无原始归属，账单导入后自动出现</td></tr>';
 }
 function avatarDD(id, el){
@@ -333,21 +306,6 @@ async function setAttrGroup(id,gid){
   try{ await apiSend(`/api/attributions/${id}`,"PUT",{group_id:gid?+gid:null}); }
   catch(e){return msg(e.message,false);}
   msg("已保存 ✅");stAttrs();
-}
-async function addAccount(){
-  if(!$("#ac_name").value)return msg("请输入账户名",false);
-  await apiSend(`/api/accounts?ledger=${lid()}`,"POST",{name:$("#ac_name").value});
-  $("#ac_name").value="";msg("账户已添加 ✅");stAccs();loadAccs();
-}
-async function delAcc(id){
-  const a = accRows.find(x => x.id === id) || {};
-  const name = a.name || "该账户";   // 极端情况（列表未拉到）兜底
-  const n = a.tx_count || 0;
-  const tip = n > 0
-    ? `删除账户「${name}」？其 ${n} 笔历史流水将变为「未指定账户」——分类和统计不变，也不会重新进入待确认。注意：之后重建同名账户不会自动关联回这些流水。`
-    : `删除账户「${name}」？该账户下没有关联流水。`;
-  if(!await uiConfirm(tip, "删除")) return;
-  await api(`/api/accounts/${id}`,{method:"DELETE"});stAccs();loadAccs();
 }
 async function loadBks(){
   const bs=await api("/api/backups");

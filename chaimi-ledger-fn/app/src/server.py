@@ -204,7 +204,7 @@ def _bump_rev() -> None:
         _REV_COND.notify_all()
 
 def _bump_lrev() -> None:
-    """账本列表代数 +1（create/update/delete_ledger、共享/移除成员、恢复备份）。"""
+    """账本列表代数 +1（建/改/删账本、共享/移除成员/改权限、用户落档、移除用户、恢复备份）。"""
     with _REV_COND:
         _LREV["n"] += 1
         _REV_COND.notify_all()
@@ -260,22 +260,56 @@ def _app_version() -> str:
         pass
     return "?"
 
+def _asset_stamp() -> str:
+    """静态资源构建戳：_STATIC 下 js/css/html 的最大 mtime。只有版本号不够——发版前
+    同版本号反复打包安装时 ?v= 不变，网关/客户端会继续回旧缓存（真机：1.0.14 两次
+    构建，手机端一直跑旧 core.js 读旧 Cookie 名，切换用户看似失效）。重装必换戳
+    （安装重写文件）、重启不变（mtime 不动，缓存继续有效）。"""
+    try:
+        return str(max(int(p.stat().st_mtime) for p in _STATIC.iterdir()
+                       if p.suffix in (".js", ".css", ".html")))
+    except OSError:
+        return "0"
+
+# 资源缓存穿透令牌 = 版本号.构建戳。进程内不变，导入时算一次
+_ASSET_V = f"{_app_version()}.{_asset_stamp()}"
+
 def _page(name: str) -> HTMLResponse:
     text = (_STATIC / name).read_text(encoding="utf-8")
     base = f'<base href="{PREFIX}/">'
     v = _app_version()
     # 版本号与上传上限注入:版本供前端 cv 信标(日志一眼可见各客户端跑的哪个版本)与
-    # ?v= 缓存换血;上限供前端上传预检(core.js MAX_UPLOAD_B 单源派生,不再手抄同值)
+    # 上传上限供前端预检(core.js MAX_UPLOAD_B 单源派生,不再手抄同值);资源令牌供前端
+    # 跳转 home 时给 URL 盖同款戳(home.html 若被缓存层扣下,旧页里的旧 JS 引用会一直
+    # 命中旧缓存——入口/跳转 URL 每次构建都变,缓存层无从扣)
     text = text.replace("<head>",
                         f'<head><script>window.CHAIMI_VER="{v}";'
+                        f'window.CHAIMI_AV="{_ASSET_V}";'
                         f'window.CHAIMI_MAX_MB={MAX_UPLOAD // 1048576}</script>' + base, 1)
-    # 静态引用一律带 ?v=版本:版本一变 URL 即变,任何缓存层(浏览器/fnOS 网关)必取新文件。
+    # 静态引用一律带 ?v=版本.构建戳:URL 一变任何缓存层(浏览器/fnOS 网关)必取新文件。
     # 单靠 no-cache 不够——网关可能按扩展名缓存 .js,升级后出现"新 HTML 引用旧 JS"
-    # (曾出现新 HTML 引用旧 JS 导致按钮无反应),HTML 里的引用链必须随版本整体换血
-    text = re.sub(r'((?:src|href)="static/[^"?]+)(?=")', rf'\1?v={v}', text)
+    # (曾出现新 HTML 引用旧 JS 导致按钮无反应),HTML 里的引用链必须随版本整体换血;
+    # 令牌带构建戳:同版本号重新打包安装(发版前迭代修复)也整体换血
+    text = re.sub(r'((?:src|href)="static/[^"?]+)(?=")', rf'\1?v={_ASSET_V}', text)
     # no-store:HTML 本体不允许任何层缓存——网关若缓存了旧 HTML,里面的旧 JS 引用会一直
     # 命中旧缓存,版本角标/?v= 都救不回来;JS/CSS 靠 ?v= 换 URL,不依赖此头
     return HTMLResponse(text, headers={"Cache-Control": "no-store"})
+
+def _home_page() -> HTMLResponse:
+    """选人页（/static/home.html 到达）。静态引用硬编码无版本号，与 _page 同款 ?v=
+    换血——否则网关按扩展名缓存 .js 时 home 拿到的 shared-lite.js 会一直陈旧
+    （真机事故形态：home 是新代码、app 拿旧 core.js，新旧混跑）。"""
+    text = (_STATIC / "home.html").read_text(encoding="utf-8")
+    text = re.sub(r'((?:src|href)="static/[^"?]+)(?=")', rf'\1?v={_ASSET_V}', text)
+    return HTMLResponse(text, headers={"Cache-Control": "no-store"})
+
+def _theme_js() -> Response:
+    """theme.js：把其中相对引用的 JS 模块（trim-sdk.js）补上资源令牌后下发。模块 import
+    写在 JS 里，_page/_home_page 的 ?v= 注入只扫 HTML、够不着它——真机访问日志里
+    trim-sdk.js 是唯一不带版本号的程序文件，SDK 随版本升级时可能被缓存层扣住旧版。"""
+    text = re.sub(r'(["\'])\./([\w.-]+\.js)\1', rf'\1./\2?v={_ASSET_V}\1',
+                  (_STATIC / "theme.js").read_text(encoding="utf-8"))
+    return Response(text, media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
 def _date_where(frm: str, to: str, col: str = "t.date") -> tuple[str, list]:
     """日期区间过滤（流水列表/导出 CSV·xlsx/小票 zip 共用）：frm 含端 >=；
@@ -303,21 +337,27 @@ def _ledger_row(ledger_id: int):
         raise HTTPException(404, "账本不存在")
     return row
 
-def _ledger_access(ledger_id: int) -> None:
+def _member_row(ledger_id: int, uid: int):
+    """uid 在该账本的共享成员行（perm 列）；不是成员返回 None。"""
+    return dbm.connect().execute(
+        "SELECT perm FROM ledger_members WHERE ledger_id=? AND uid=?", (ledger_id, uid)).fetchone()
+
+def _ledger_access(ledger_id: int, write: bool = False) -> None:
     """账本访问判定（MULTIUSER-PLAN §2.3）：系统上下文放行（机器人/本地开发），
     但同样要求账本存在——此前系统上下文跳过存在性检查，对已删账本写入会走到
     FK 插入变 500，import_confirm 等端点为此各自补丁，现收口在此一处；
     飞牛用户须为 owner 或共享成员。不存在 404，无权 403。
-    所有带 ledger 参数/可反查 ledger_id 的端点都经此咽喉点。"""
+    write=True 给写接口用（记账/改删/导入/设置）：共享权限是「只读」的成员同样 403，
+    所有者和读写成员照旧。所有带 ledger 参数/可反查 ledger_id 的端点都经此咽喉点。"""
     uid = _uid()
-    if uid is None:
-        _ledger_row(ledger_id)
-        return
     row = _ledger_row(ledger_id)
-    if row["owner_uid"] == uid or dbm.connect().execute(
-            "SELECT 1 FROM ledger_members WHERE ledger_id=? AND uid=?", (ledger_id, uid)).fetchone():
+    if uid is None or row["owner_uid"] == uid:
         return
-    raise HTTPException(403, "无权访问该账本（可请所有者共享给你）")
+    m = _member_row(ledger_id, uid)
+    if m is None:
+        raise HTTPException(403, "无权访问该账本（可请所有者共享给你）")
+    if write and m["perm"] == "ro":
+        raise HTTPException(403, "这本账别人共享给你时设的是只读，不能修改（要改请找账本所有者）")
 
 def _my_ledger_ids(uid: int) -> set:
     """uid 可访问的账本 id 集（owner+共享成员，与 _ledger_access 同口径）。"""
@@ -342,20 +382,24 @@ def _owner_or_403(ledger_id: int) -> None:
     if _ledger_row(ledger_id)["owner_uid"] != uid:
         raise HTTPException(403, "仅账本所有者可操作")
 
-def _row_of(table: str, rid: int):
+def _row_of(table: str, rid: int, what: str = "", write: bool = False):
     """按资源 id 取整行并过 ACL（id 类端点的越权防护：流水/分类/账户/映射/
     归属等 id 全库自增，不反查就等于跳过隔离）。行不存在/超界 404——取行与鉴权
-    一次查询完成，调用方不再为兜并发删除窗口补第二个 SELECT。"""
+    一次查询完成，调用方不再为兜并发删除窗口补第二个 SELECT。给了 what 时 404
+    文案是「{what}不存在」（前端会把 detail 弹给用户），缺省用框架默认文案。
+    write=True 给更新/删除类端点用（只读成员 403，见 _ledger_access）。"""
+    miss = HTTPException(404, f"{what}不存在") if what else HTTPException(404)
     if not _id64_ok(rid):
-        raise HTTPException(404)   # 超大 id 绑参 OverflowError 500，先按不存在拦下
+        raise miss   # 超大 id 绑参 OverflowError 500，先按不存在拦下
     row = dbm.connect().execute(f"SELECT * FROM {table} WHERE id=?", (rid,)).fetchone()
     if not row:
-        raise HTTPException(404)
-    _ledger_access(row["ledger_id"])
+        raise miss
+    _ledger_access(row["ledger_id"], write)
     return row
 
 def _row_ledger(table: str, rid: int) -> int:
-    return _row_of(table, rid)["ledger_id"]
+    """写接口用（调用方全是更新/删除类端点）：取行并过写权限，返回所属账本。"""
+    return _row_of(table, rid, write=True)["ledger_id"]
 
 # ---------- 页面 / 健康 ----------
 
@@ -366,13 +410,21 @@ def _cookie_id(raw) -> int:
     其余按 0（没有）。Cookie 是客户端能改的值，与 _uid_header_ok 一样从严。"""
     return int(raw) if raw and raw.isascii() and raw.isdigit() and len(raw) <= 18 else 0
 
-def _device_memory(cookies) -> tuple[int, int] | None:
+def _mem_user_key(lid: int, uid) -> str:
+    """设备记忆的用户 Cookie 名：按飞牛账号分仓（_u{uid}）——浏览器 Cookie 只认设备不认
+    登录者，不分仓时家人共用同一浏览器会互相顶进对方的记账人（换账号打开=直接以上一个
+    人的身份进主界面，各自的选择还会互相覆盖）。系统上下文（无网关身份：本地开发/机器
+    人）沿用不分仓旧名。与前端 shared-lite.js 的 userCk 同口径单源。"""
+    return f"chaimi_user_{lid}_u{uid}" if uid else f"chaimi_user_{lid}"
+
+def _device_memory(cookies, uid) -> tuple[int, int] | None:
     """设备记忆问库验证。前端把「上次用的账本、这个账本上次用的用户」记在 Cookie 里
-    （chaimi_ledger=账本id，chaimi_user_{账本id}=用户id，读写见 shared-lite.js）。
-    有效 = 账本当前用户还能访问（_ledger_access 同口径）且用户还在这个账本下，与 home
-    自动进入、app 的 restoreCurUser 判的是同一件事。有效返回 (账本id, 用户id)，否则 None。"""
+    （chaimi_ledger=账本id，chaimi_user_{账本id}[_u{飞牛uid}]=用户id，读写见 shared-lite.js
+    的 userCk）。有效 = 账本当前用户还能访问（_ledger_access 同口径）且用户还在这个账本
+    下，与 home 自动进入、app 的 restoreCurUser 判的是同一件事。有效返回 (账本id, 用户id)，
+    否则 None。"""
     lid = _cookie_id(cookies.get("chaimi_ledger"))
-    gid = _cookie_id(cookies.get(f"chaimi_user_{lid}")) if lid else 0
+    gid = _cookie_id(cookies.get(_mem_user_key(lid, uid))) if lid else 0
     if not gid:
         return None
     try:
@@ -384,7 +436,37 @@ def _device_memory(cookies) -> tuple[int, int] | None:
         return None
     return lid, gid
 
-def _app_page(mem: tuple[int, int] | None) -> HTMLResponse:
+def _req_tag(request) -> str:
+    """日志里的客户端标识。ck=实收的 chaimi Cookie（手机上同名 Cookie 可能存着两份、读到
+    哪份取决于顺序，所以要原样看）；ua=去空格截断的 User-Agent（真机上手机与电脑的请求
+    在访问日志里分不开）。"""
+    h = request.headers
+    ck = "; ".join(p.strip() for p in (h.get("cookie") or "").split(";") if "chaimi" in p)[:160]
+    return f"ck=[{ck}] ua={(h.get('user-agent') or '').replace(' ', '')[:80]}"
+
+def _mem_desc(mem: tuple[int, int] | None) -> str:
+    """入口日志的记忆描述：'账本/用户' 或 '无'。"""
+    return f"{mem[0]}/{mem[1]}" if mem else "无"
+
+@app.get("/api/user-memory", include_in_schema=False)
+@app.post("/api/user-memory", include_in_schema=False)
+def user_memory(ledger: int, user: int, request: Request, via: str = "pick", src: str = ""):
+    """设备记忆信标（GET=home 选人 / POST=app 恢复，restore 走 sendBeacon 须 POST）。
+    真机排查「切换记账人不生效」时访问日志既看不到客户端身份也看不到恢复结果——
+    选人、恢复各报一次，与入口判定日志对读即可还原全链路。只记日志不写 Cookie：
+    记忆的写入在页面侧（shared-lite.js 的 memSet）；这里曾由服务端同值续写，但手机上
+    服务端读到的是旧的那份 Cookie、正常浏览器紧随的 /app 又会续期，两头无价值，删。"""
+    _ledger_access(ledger)
+    uid = _uid()
+    row = dbm.connect().execute(
+        "SELECT name FROM attribution_groups WHERE id=? AND ledger_id=?",
+        (user, ledger)).fetchone() if user else None
+    name = row["name"] if row else ("无" if not user else "?")
+    log.info(f"记忆信标[{via}{'·' + src if src else ''}]: uid={uid} 账本={ledger} "
+             f"用户={user}({name}) {_req_tag(request)}")
+    return {"ok": True}
+
+def _app_page(mem: tuple[int, int] | None, uid) -> HTMLResponse:
     """主界面。设备记忆有效时把这两个 Cookie 由服务端重发一遍：一来续期；二来页面脚本
     写的 Cookie 在 Safari/iOS 上最多活 7 天，服务端下发的不受这个限制——home 选完人
     紧接着就请求 /app，刚写的记忆在这里换成长期的。Path 必须与前端一致（shared-lite.js
@@ -392,39 +474,50 @@ def _app_page(mem: tuple[int, int] | None) -> HTMLResponse:
     resp = _page("app.html")
     if mem:
         lid, gid = mem
-        for k, v in (("chaimi_ledger", lid), (f"chaimi_user_{lid}", gid)):
+        for k, v in (("chaimi_ledger", lid), (_mem_user_key(lid, uid), gid)):
             resp.set_cookie(k, str(v), max_age=_MEM_MAX_AGE, path=PREFIX.rstrip("/") or "/",
                             samesite="lax")
     return resp
 
 @app.get("/", include_in_schema=False)
 def index(request: Request):
-    """应用入口。飞牛用户按设备记忆分流：记着有效用户的设备直接给主界面；没记忆或记忆
-    失效（换设备、清了浏览器数据、无痕窗口、用户或账本已不在）的 302 到 home 选人/建
-    用户。没带 Cookie 的设备不进 _device_memory、不问库——无从判断，直接去 home。
-    记忆以前存在 localStorage，服务端看不见，只能一律先 302 到 home 让页面脚本判定，
-    老用户每次打开都多过一个页面、启动画面中间闪一下；更早的版本看到有账本就给主界面，
-    记忆失效时又会先渲染再被弹回。现在判定在服务端问库完成，两种情况都不再发生。
+    """应用入口。登录的飞牛用户分三种情况（理由见下方注释）：Cookie 记忆有效 → 直出
+    主界面并续期；Cookie 在但失效 → 也直出主界面，页面自己从 localStorage 恢复用户；
+    一个 Cookie 都没有（新设备/清过数据/无痕窗口）→ 302 到 home 选人/建用户。
     系统上下文（机器人/本地开发）照常直出应用。
     分流前必须 _touch_fn_user：admin 认领无主账本与家人「打开过一次应用」的共享选人
     前提都不能丢档；认领会改账本归属，也得排在记忆验证之前。"""
     u = _user()
     if u:
         _touch_fn_user(u)
-    # 没带 Cookie（新设备/清过数据/无痕窗口）无从判断：不问库，直接 302 home；
-    # 带了才问库验证（_device_memory），有效直出主界面并由服务端续期
-    mem = _device_memory(request.cookies) if request.cookies.get("chaimi_ledger") else None
-    if u and not mem:
-        return RedirectResponse(f"{PREFIX}/static/home.html", status_code=302,
+    # 分流三态（记忆的主存已移到页面侧 localStorage，Cookie 只是服务端可见的副本）：
+    #   记忆有效 → 直出主界面并续期；Cookie 一个都没有（真新设备/清过数据/无痕）→
+    #   无从判断，302 home；Cookie 在但失效 → 也直出主界面——手机上 Cookie 可能一直是
+    #   旧值（鸿蒙真机：同名 Cookie 存了两份，服务端读到旧的那份），localStorage 里
+    #   才是真记忆，页面 restoreCurUser 自恢复；真没有时 userGateOpen 弹回 home（全程
+    #   闸门盖着，不闪半成品）。若这里 302 home，这类设备每次打开都「home→自动进入
+    #   →app」两跳两屏启动画面（真机跳闪反馈），直出只一屏。
+    uid = _uid()
+    has_ck = bool(request.cookies.get("chaimi_ledger"))
+    mem = _device_memory(request.cookies, uid) if has_ck else None
+    if u and not has_ck:
+        # 302 目标带资源令牌：home.html 的 URL 每次构建都变，缓存层（webview/网关若
+        # 不认 no-store）无从扣下旧页（旧页里的旧 JS 引用会一直命中旧缓存）
+        log.info(f"入口→选人页(无Cookie): uid={uid} {_req_tag(request)}")
+        return RedirectResponse(f"{PREFIX}/static/home.html?v={_ASSET_V}", status_code=302,
                                 headers={"Cache-Control": "no-store"})
-    return _app_page(mem)
+    log.info(f"入口直进: uid={uid} 记忆={_mem_desc(mem)} {_req_tag(request)}")
+    return _app_page(mem, uid)
 
 @app.get("/app", include_in_schema=False)
 def app_page(request: Request):
     """主应用直入页：home 选定/自动进入的目标（enter → "app"）。不做入口分流，一定给
     主界面——home 刚写的记忆万一没被带到服务端（比如网关不转发 Cookie），走 / 会被
     当成没记忆弹回 home，与 home 的自动进入互为循环。"""
-    return _app_page(_device_memory(request.cookies))
+    uid = _uid()
+    mem = _device_memory(request.cookies, uid)
+    log.info(f"/app: uid={uid} 记忆={_mem_desc(mem)} {_req_tag(request)}")
+    return _app_page(mem, uid)
 
 # 登录/用户选择页即静态文件 /static/home.html（自带 <base>，经 / 入口 302 或前端
 # location.replace 到达）——曾有的 /home 别名路由（_page 版）无任何引用方，网关化后移除。
@@ -439,7 +532,12 @@ def _no_cache_file(base: Path, name: str) -> FileResponse:
 
 @app.get("/static/{name}", include_in_schema=False)
 def static_file(name: str):
-    # 单文件应用拆分后避免升级后浏览器沿用旧 CSS/JS：与 _page 一致禁缓存
+    # 单文件应用拆分后避免升级后浏览器沿用旧 CSS/JS：与 _page 一致禁缓存。
+    # home.html 与 theme.js 经服务端改写后下发（见各自函数），其余原样文件下发
+    if name == "home.html":
+        return _home_page()
+    if name == "theme.js":
+        return _theme_js()
     return _no_cache_file(_STATIC, name)
 
 @app.get("/images/{name}", include_in_schema=False)
@@ -481,15 +579,18 @@ class LedgerIn(BaseModel):
 
 @app.get("/api/ledgers")
 def list_ledgers(all: bool = False):
-    """账本列表：飞牛用户=我拥有+共享给我（附 mine 标记，false=共享来的）；
-    ?all=1 仅 admin（设置页机器人绑定的账本下拉需全库账本名）；系统上下文返回全部。
-    过滤口径复用 _my_ledger_ids（与 _ledger_access 同源，不再各写一份 SQL）。"""
+    """账本列表：飞牛用户=我拥有+共享给我（附 mine 标记，false=共享来的；ro=true 是所有者
+    把共享权限设成了只读）；?all=1 仅 admin（设置页机器人绑定的账本下拉需全库账本名）；
+    系统上下文返回全部。过滤口径复用 _my_ledger_ids（与 _ledger_access 同源，不再各写一份 SQL）。"""
     uid = _uid()
     rows = [dict(r) for r in dbm.connect().execute("SELECT * FROM ledgers ORDER BY sort, id")]
     if uid is None or (all and _isadmin()):
         return rows
     mine = _my_ledger_ids(uid)
-    return [{**r, "mine": r["owner_uid"] == uid} for r in rows if r["id"] in mine]
+    ro = {r["ledger_id"] for r in dbm.connect().execute(
+        "SELECT ledger_id FROM ledger_members WHERE uid=? AND perm='ro'", (uid,))}
+    return [{**r, "mine": r["owner_uid"] == uid, "ro": r["owner_uid"] != uid and r["id"] in ro}
+            for r in rows if r["id"] in mine]
 
 @app.post("/api/ledgers")
 def create_ledger(body: LedgerIn):
@@ -541,20 +642,20 @@ def update_ledger(lid: int, body: LedgerUpdIn):
                   "currency=COALESCE(?, currency), budget=COALESCE(?, budget) WHERE id=?",
                   (body.name, body.icon, body.currency, body.budget, lid))
     _bump_lrev()   # 名字/币种变了，各端下拉标签同步
-    _bump_rev()    # 预算变了，统计与设置页预算行跨端同步
+    _bump_rev()    # 预算变了，统计与账户页的预算卡跨端同步
     return {"ok": True}
 
 class BudgetIn(BaseModel):
     """独立预算端点的写体（预算的第三个写入口，与 LedgerIn/LedgerUpdIn 同挂 _budget_cap——
-    此前漏挂：直调传超 int64 预算 500、传负数静默落库，AI 查账与设置页的折算随之错乱）。"""
+    此前漏挂：直调传超 int64 预算 500、传负数静默落库，AI 查账与账户页的折算随之错乱）。"""
     budget: Optional[int] = None
     _budget_range = field_validator("budget")(_budget_cap)
 
 @app.put("/api/ledgers/{lid}/budget")
 def update_ledger_budget(lid: int, body: BudgetIn):
-    """预算是账本级共享设置：owner 与共享成员都可改（2026-10-29 修订；
-    名称/币种/图标仍 owner-only，走 update_ledger）。"""
-    _ledger_access(lid)
+    """预算是账本级共享设置：owner 与读写成员都可改（2026-10-29 修订；
+    名称/币种/图标仍 owner-only，走 update_ledger；只读成员 403）。"""
+    _ledger_access(lid, write=True)
     with dbm.connect() as c:
         c.execute("UPDATE ledgers SET budget=COALESCE(?, budget) WHERE id=?",
                   (body.budget, lid))
@@ -629,30 +730,50 @@ def _touch_fn_user(u: dict) -> None:
                 if n:
                     log.info(f"多用户迁移：{n} 个无主账本归属 admin「{u['username']}」(uid={u['uid']})")
         _touch_state[u["uid"]] = (u["username"], bool(u["isadmin"]), ts)
+        _bump_lrev()   # 名单变了（新用户、改名）：各端重拉账本列表，开着的共享窗口也跟着重拉
     except Exception as e:
         # 静默放行口径不变（docstring：入口不因 DB 忙 500），但零日志会掩盖持续故障——留痕
         log.warning(f"用户落档失败(忽略): uid={u.get('uid')} {type(e).__name__}: {e}")
 
 @app.get("/api/users")
 def list_users():
-    """打开过应用的飞牛用户（共享选人器数据源；家庭内网应用，用户名互通无隐私边界）。"""
+    """打开过应用的飞牛用户（共享选人数据源；家庭内网应用，用户名互通无隐私边界）。"""
     return [dict(r) for r in dbm.connect().execute(
         "SELECT uid, username, isadmin, last_seen FROM known_users ORDER BY last_seen DESC")]
+
+@app.delete("/api/users/{uid}")
+def del_known_user(uid: int):
+    """从「打开过应用的飞牛用户」里移除一个账号（仅管理员）：known_users 删档，对方在各账本的
+    共享一并取消。这张表只靠「谁来打开过」往里加（fnOS 没有用户列表接口），账号在飞牛里删掉、
+    或绕过网关直接调接口带进来的身份，都会留下查不到人的档，只有这里能清。"""
+    _admin_or_403()
+    if not _id64_ok(uid):
+        raise HTTPException(404, "用户不存在")   # 超界 id 绑参会 OverflowError
+    with dbm.connect() as c:
+        c.execute("DELETE FROM known_users WHERE uid=?", (uid,))
+        c.execute("DELETE FROM ledger_members WHERE uid=?", (uid,))
+    _touch_state.pop(uid, None)   # 落档节流的缓存一并清：不清的话，这个人 5 分钟内再打开会被当成「已经记过」而不重新落档
+    _bump_lrev()   # 被移除的人若正开着共享给他的账本：账本列表代数变了，页面回落到选人页
+    return {"ok": True}
 
 @app.get("/api/ledgers/{lid}/members")
 def list_members(lid: int):
     _owner_or_403(lid)
     return [dict(r) for r in dbm.connect().execute(
-        "SELECT m.uid, m.added_at, k.username, k.last_seen FROM ledger_members m "
+        "SELECT m.uid, m.perm, m.added_at, k.username, k.last_seen FROM ledger_members m "
         "LEFT JOIN known_users k ON k.uid=m.uid WHERE m.ledger_id=? ORDER BY m.uid", (lid,))]
 
 @app.put("/api/ledgers/{lid}/members")
-def add_member(lid: int, body: dict):
-    """共享账本给飞牛用户：对方须打开过应用（known_users 有档）。只授权不动账本数据——
+def set_member(lid: int, body: dict):
+    """共享账本给飞牛用户，或改已共享成员的权限：{uid, perm}，perm=rw 读写（缺省）/ ro 只读。
+    对方须打开过应用（known_users 有档）。只授权不动账本数据——
     不自动建记账用户（用户反馈定案）：对方记账时自选账本里的记账用户，归属口径由
     owner 在「用户与预算」自理；若存在与对方飞牛用户名同名的记账用户，前端仍会
     默认选中它（core.restoreCurUser 的同名匹配，机会性生效）。"""
     _owner_or_403(lid)
+    perm = body.get("perm") or "rw"
+    if perm not in ("rw", "ro"):
+        raise HTTPException(400, "perm 须为 rw（读写）或 ro（只读）")
     try:
         uid = int(body.get("uid") or 0)
     except (TypeError, ValueError):
@@ -661,10 +782,12 @@ def add_member(lid: int, body: dict):
         raise HTTPException(400, "该用户还没打开过柴米记账，请对方先登录飞牛打开一次应用")
     with dbm.connect() as c:
         # added_at 显式给本地时（老库 SCHEMA 的 DEFAULT datetime('now') 是 UTC，
-        # 显式值新旧库口径一致；与 imported_at 的 2026-11 时区迁移同批）
-        c.execute("INSERT OR IGNORE INTO ledger_members(ledger_id, uid, added_at) VALUES(?,?,?)",
-                  (lid, uid, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
-    _bump_lrev()   # 被共享方在线即见新账本（lrev 触发重拉账本下拉）
+        # 显式值新旧库口径一致；与 imported_at 的 2026-11 时区迁移同批）。
+        # 已是成员的只改权限，共享时间不动
+        c.execute("INSERT INTO ledger_members(ledger_id, uid, perm, added_at) VALUES(?,?,?,?) "
+                  "ON CONFLICT(ledger_id, uid) DO UPDATE SET perm=excluded.perm",
+                  (lid, uid, perm, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+    _bump_lrev()   # 被共享方在线即见新账本；改权限后对方页面随即按新权限收起或放开写入口
     return {"ok": True}
 
 @app.delete("/api/ledgers/{lid}/members")
@@ -703,7 +826,7 @@ class CategoryIn(BaseModel):
 
 @app.post("/api/categories")
 def create_category(ledger: int, body: CategoryIn):
-    _ledger_access(ledger)
+    _ledger_access(ledger, write=True)
     if body.parent_id is not None:
         # 父分类必须属于本账本的一级分类：跨账本 parent（id 可枚举）会让分类列表
         # LEFT JOIN 出他账本名（越权泄漏），分类来源复制 copy_ledger_categories
@@ -769,6 +892,9 @@ _ATTR_RESOLVE = (
     f"AND _g2.name={_attr_jx} ")
 _ATTR_EXPR = f"COALESCE(_gx.name, _g2.name, {_attr_jx})"
 _ATTR_DISPLAY = (_ATTR_EXPR + " AS attr_display")
+# 按用户筛选时每笔流水算谁的归属：退款行一律看原消费（ro），和统计把退款记在原消费名下同一口径；
+# 原消费没填归属时退款行也不归任何人，不退回去用它自己的归属，明细才能和汇总条对上账
+_ATTR_OWNER = "CASE WHEN t.refund_for IS NULL THEN t.tags ELSE ro.tags END"
 
 def _attr_group_absorb(c, ledger: int, name: str) -> None:
     """建组/改组时吸收同名归属行：其流水的归属名==组名，经同名路径仍归本组，名单不保留孤行。"""
@@ -821,7 +947,7 @@ def _group_body(body: AttrGroupIn) -> tuple[str, str]:
 
 @app.post("/api/attribution-groups")
 def create_attr_group(ledger: int, body: AttrGroupIn):
-    _ledger_access(ledger)
+    _ledger_access(ledger, write=True)
     name, avatar = _group_body(body)
     with dbm.connect() as c:
         _check_attr_group_name(c, ledger, name)
@@ -849,13 +975,8 @@ def rename_attr_group(gid: int, body: AttrGroupUpdIn):
         raise HTTPException(400, "用户名不能为空")
     if body.avatar is not None:
         _check_avatar(body.avatar)
+    g = _row_of("attribution_groups", gid, "分组", write=True)
     with dbm.connect() as c:
-        if not _id64_ok(gid):
-            raise HTTPException(404, "分组不存在")
-        g = c.execute("SELECT ledger_id, name FROM attribution_groups WHERE id=?", (gid,)).fetchone()
-        if not g:
-            raise HTTPException(404, "分组不存在")
-        _ledger_access(g["ledger_id"])
         if name and name != g["name"]:
             _check_attr_group_name(c, g["ledger_id"], name, gid)
             # 手动账存的是组名（编辑弹窗选分组）：改名同步改写已存旧组名的用户侧流水，否则会「掉组」；
@@ -874,13 +995,8 @@ def rename_attr_group(gid: int, body: AttrGroupUpdIn):
 @app.delete("/api/attribution-groups/{gid}")
 def delete_attr_group(gid: int):
     # FK ON DELETE SET NULL：名单成员自动回未分组；导入流水的原始归属名不动；
+    g = _row_of("attribution_groups", gid, "用户", write=True)
     with dbm.connect() as c:
-        if not _id64_ok(gid):
-            raise HTTPException(404, "用户不存在")
-        g = c.execute("SELECT ledger_id, name FROM attribution_groups WHERE id=?", (gid,)).fetchone()
-        if not g:
-            raise HTTPException(404, "用户不存在")
-        _ledger_access(g["ledger_id"])
         n = c.execute("SELECT COUNT(*) FROM attribution_groups WHERE ledger_id=?",
                       (g["ledger_id"],)).fetchone()[0]
         if n <= 1:
@@ -904,13 +1020,8 @@ class AttrGroupSetIn(BaseModel):
 @app.put("/api/attributions/{aid}")
 def update_attribution(aid: int, body: AttrGroupSetIn):
     """归属设分组/移出组（group_id=null 移出）。只改名单表，历史流水不动，统计口径即时生效。"""
+    a = _row_of("attributions", aid, "归属", write=True)
     with dbm.connect() as c:
-        if not _id64_ok(aid):
-            raise HTTPException(404, "归属不存在")
-        a = c.execute("SELECT ledger_id FROM attributions WHERE id=?", (aid,)).fetchone()
-        if not a:
-            raise HTTPException(404, "归属不存在")
-        _ledger_access(a["ledger_id"])
         if body.group_id is not None:
             g = c.execute("SELECT ledger_id FROM attribution_groups WHERE id=?",
                           (body.group_id,)).fetchone()
@@ -921,19 +1032,20 @@ def update_attribution(aid: int, body: AttrGroupSetIn):
     return {"ok": True}
 
 @app.get("/api/accounts")
-def list_accounts(ledger: int, frm: str = Query("", alias="from"), to: str = ""):
-    """账户列表。带区间时附账本级汇总（设置页账户表+预算行用）：
+def list_accounts(ledger: int, frm: str = Query("", alias="from"), to: str = "", user: int = 0):
+    """账户列表。带区间时附账本级汇总（账户页的卡片和预算卡用）：
     net_expense=含未选账户支出的区间净支出（退款按原消费日归因，与按账户拆分的
     spend 列因口径差异可能不相等）、months=区间覆盖的自然月数（预算折算，
     db.range_months 单源）。汇总放顶层而非平铺到行上——账户全删空时（流水都成
-    「未指定账户」）汇总仍在，此前借道首行传输会静默丢。"""
+    「未指定账户」）汇总仍在，此前借道首行传输会静默丢。
+    user=范围条「按用户筛选」选中的记账用户（归属组 id，0=全部）：spend 与净支出跟着筛。"""
     # frm：形参不能叫 from（Python 关键字），query 名用 alias 保持 ?from=；
     # to 为排他上界（裸次日/周期首日，前端 accScopeInfo 经 rangeDto 单源转换）
     _ledger_access(ledger)
     rows = [dict(r) for r in dbm.connect().execute(
         "SELECT * FROM accounts WHERE ledger_id=? ORDER BY sort, id", (ledger,))]
     # spend 口径（毛支出-退款转账）在 db.account_spend_map 唯一实现，与 AI kind=account 共用
-    spend_map = dbm.account_spend_map(dbm.connect(), ledger, frm, to)
+    spend_map = dbm.account_spend_map(dbm.connect(), ledger, frm, to, user)
     # 全量流水笔数（不受日期范围影响）：删账户确认框提示"将置空 N 笔"用，
     # 口径与 delete_account 的两条 UPDATE 一致（付款列+收款列都算，按**笔**去重——
     # 此前 UNION 单列去重让 COUNT 恒为 1，删除确认框的笔数提示失真）
@@ -948,7 +1060,7 @@ def list_accounts(ledger: int, frm: str = Query("", alias="from"), to: str = "")
         r["tx_count"] = cnt.get(r["id"], 0)
     out: dict = {"items": rows}
     if frm or to:
-        out["net_expense"] = dbm.stats_summary_range(dbm.connect(), ledger, *_span(frm, to))["net_expense"]
+        out["net_expense"] = dbm.stats_summary_range(dbm.connect(), ledger, *_span(frm, to), user)["net_expense"]
         out["months"] = dbm.range_months(*_span(frm, to))
     return out
 
@@ -959,10 +1071,14 @@ class AccountIn(BaseModel):
 
 @app.post("/api/accounts")
 def create_account(ledger: int, body: AccountIn):
-    _ledger_access(ledger)
+    _ledger_access(ledger, write=True)
     with dbm.connect() as c:
-        cur = c.execute("INSERT INTO accounts(ledger_id, name, type) VALUES(?,?,?)",
-                        (ledger, body.name, body.type))
+        # sort 取账本内最大值 +1：新账户排在列表末尾（列页/全局下拉都按 sort,id 排）。
+        # 不能落默认 0——建账播种的账户占着 0,1,2…，DEFAULT 0 会让新账户混到它们前面
+        nxt = c.execute("SELECT COALESCE(MAX(sort), -1) + 1 FROM accounts WHERE ledger_id=?",
+                        (ledger,)).fetchone()[0]
+        cur = c.execute("INSERT INTO accounts(ledger_id, name, type, sort) VALUES(?,?,?,?)",
+                        (ledger, body.name, body.type, nxt))
     _bump_rev()
     return {"id": cur.lastrowid}
 
@@ -980,7 +1096,7 @@ def delete_account(aid: int):
     """1.0.1 起不再把关联流水打回待确认——旧版 `need_confirm=1` 会把该账户全部
     历史流水瞬间塞满待确认队列（真机事故：删一个旧账户，次日发现待确认爆满）。
     账户置空即可：分类/统计不受影响，流水照常显示为「未指定账户」。"""
-    name = _row_of("accounts", aid)["name"]
+    name = _row_of("accounts", aid, write=True)["name"]
     c = dbm.connect()
     with c:
         # 收款账户列一并置空（与账户合并改指两列同口径）：旧版导出转账行带 to_account_id，
@@ -1103,7 +1219,7 @@ _TX_HEAD = ("SELECT t.*, c.name AS category_name, a.name AS account_name, "
 
 def _tx_conditions(ledger: int, _from: str, to: str, type: str, category: int,
                    need_confirm: bool, q: str, renqing_name: str, attribution: str,
-                   with_refunds: bool, ids: str) -> list[tuple[str, list]]:
+                   with_refunds: bool, ids: str, user: int = 0) -> list[tuple[str, list]]:
     """list_transactions 的筛选收集：以 (SQL 片段, 参数表) 二元组返回，片段与参数
     同组维护（此前两列平行 append，category 分支一次追加 7 个参数对位 7 个 ?，
     加筛选要同步两处）。"""
@@ -1184,6 +1300,8 @@ def _tx_conditions(ledger: int, _from: str, to: str, type: str, category: int,
         conds.append((f"AND {_ATTR_EXPR}=?", [base]))
         if src:
             conds.append(("AND t.source=?", [src]))
+    # 范围条「按用户筛选」（记账用户=归属组 id），与其余筛选正交叠加
+    conds.append(dbm.user_frag(user, _ATTR_OWNER))
     return conds
 
 def _refund_origin_dict(r) -> dict | None:
@@ -1205,13 +1323,13 @@ def list_transactions(ledger: int, _from: str = Query("", alias="from"), to: str
                       category: int = 0, need_confirm: bool = False, q: str = "",
                       renqing_name: str = "", attribution: str = "",
                       with_refunds: bool = False,
-                      ids: str = "", page: int = 1, page_size: int = 50):
+                      ids: str = "", page: int = 1, page_size: int = 50, user: int = 0):
     _ledger_access(ledger)
     # 分页钳制：页号 ≥1、≤10^7（OFFSET 乘积须留 int64 内）；页大小 ≤500（明细弹窗最大口径），无上限放行会一次拉全账本
     page = max(1, min(page, 10 ** 7))
     page_size = max(1, min(page_size, 500))
     conds = _tx_conditions(ledger, _from, to, type, category, need_confirm,
-                           q, renqing_name, attribution, with_refunds, ids)
+                           q, renqing_name, attribution, with_refunds, ids, user)
     where = _TX_HEAD + " " + " ".join(frag for frag, _ in conds)
     args = [ledger] + [a for _, params in conds for a in params]
     # 全量过滤集一次聚合（COUNT+三类合计单遍扫描，此前 COUNT 与 GROUP BY 各扫一遍）：
@@ -1244,7 +1362,7 @@ def _tx_date(raw: str, old: str = "") -> str:
 
 @app.post("/api/transactions")
 def create_transaction(ledger: int, body: TxIn):
-    _ledger_access(ledger)
+    _ledger_access(ledger, write=True)
     with dbm.connect() as c:
         _check_tx_refs(c, ledger, body.category_id, body.account_id, body.to_account_id)
         rp = _check_receipt_path(c, ledger, body.receipt_path)
@@ -1267,18 +1385,12 @@ def create_transaction(ledger: int, body: TxIn):
 
 @app.put("/api/transactions/{tid}")
 def update_transaction(tid: int, body: TxIn):
-    if not _id64_ok(tid):
-        raise HTTPException(404, "流水不存在")   # 超大 id 绑参 OverflowError 500，先按不存在拦下
+    old = _row_of("transactions", tid, "流水", write=True)
     with dbm.connect() as c:
         # name/merchant/order_no 允许单独更新：传 null 保持原值（COALESCE），不传不会被清空
         # receipt_path：None=保持原值；""=清空(NULL)；非空=覆盖。SQLite 无「参数是否为 NULL」的
         # 内省，原 COALESCE(NULLIF(?, ''), receipt_path) 会把 "" 与 None 同视（都保留原值），
         # 故用 CASE WHEN 显式三分。
-        old = c.execute("SELECT ledger_id, receipt_path, date, category_id, refund_for FROM transactions WHERE id=?",
-                        (tid,)).fetchone()
-        if not old:
-            raise HTTPException(404, "流水不存在")
-        _ledger_access(old["ledger_id"])
         # 已关联退款的行必须保持不计收支：改成 expense/income 会让该行既计入毛支出、
         # 又被 _refund_sum（不校验 r.type）按退款扣减原消费——一笔钱扣两次。前端有同款
         # 拦截（saveEditTx/txItemCatChange），这里是 API 直调的服务端兜底。
@@ -1358,7 +1470,7 @@ class TxBatchIn(BaseModel):
 
 @app.post("/api/transactions/batch_update")
 def batch_update_transactions(ledger: int, body: TxBatchIn):
-    _ledger_access(ledger)
+    _ledger_access(ledger, write=True)
     if not body.ids:
         raise HTTPException(400, "未选择流水")
     updated = 0
@@ -1410,7 +1522,7 @@ def _tx_row_in_ledger(c, ledger: int, tid: int, cols: str = "ledger_id"):
 def batch_delete_transactions(ledger: int, body: TxBatchDelIn):
     """批量删除：跳过规则与批量修改同款（跨账本/已删 id 直接跳过，全选后他端删数据的竞态）。
     逐笔走 delete_tx——删原消费自动解链其退款行；关联小票文件一并清理。"""
-    _ledger_access(ledger)
+    _ledger_access(ledger, write=True)
     if not body.ids:
         raise HTTPException(400, "未选择流水")
     paths = []
@@ -1448,7 +1560,7 @@ class ResolveIn(BaseModel):
 def resolve_pending(tid: int, body: ResolveIn):
     """处理待确认：改分类 / 关联退款。改分类只对当笔负责（manual_cat 保护），
     不回写学习映射——1.0.2 前这里会把用户手选泛化成该源分类的全局规则。"""
-    row = _row_of("transactions", tid)
+    row = _row_of("transactions", tid, write=True)
     lid = row["ledger_id"]
     tx_amount = row["amount"]
     c = dbm.connect()
@@ -1479,23 +1591,24 @@ def _ledger_month(ledger: int, month: str) -> None:
     except ValueError as e:
         raise HTTPException(400, str(e))
 
+# user=范围条「按用户筛选」选中的记账用户（归属组 id，0=全部），统计各端点同参同义
 @app.get("/api/stats/summary")
-def stats_summary(ledger: int, month: str):
+def stats_summary(ledger: int, month: str, user: int = 0):
     _ledger_month(ledger, month)
-    return dbm.stats_summary(dbm.connect(), ledger, month)
+    return dbm.stats_summary(dbm.connect(), ledger, month, user)
 
 @app.get("/api/stats/calendar")
-def stats_calendar(ledger: int, month: str):
+def stats_calendar(ledger: int, month: str, user: int = 0):
     _ledger_month(ledger, month)
-    return dbm.stats_calendar(dbm.connect(), ledger, month)
+    return dbm.stats_calendar(dbm.connect(), ledger, month, user=user)
 
 @app.get("/api/stats/category")
-def stats_category(ledger: int, month: str, type: str = "expense"):
+def stats_category(ledger: int, month: str, type: str = "expense", user: int = 0):
     _ledger_month(ledger, month)
-    return dbm.stats_category(dbm.connect(), ledger, month, type)
+    return dbm.stats_category(dbm.connect(), ledger, month, type, user)
 
 @app.get("/api/stats/monthly")
-def stats_monthly(ledger: int, year: str):
+def stats_monthly(ledger: int, year: str, user: int = 0):
     _ledger_access(ledger)
     # 年份格式裁判单源在 db.year_range（AI 查账同口径）：非 4 位年份生成的 "26-01-01"
     # 区间在 date 字典序比较下结果不可预期
@@ -1503,12 +1616,12 @@ def stats_monthly(ledger: int, year: str):
         dfrom, dto = dbm.year_range(year)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    return dbm.stats_trend(dbm.connect(), ledger, dfrom, dto)
+    return dbm.stats_trend(dbm.connect(), ledger, dfrom, dto, user)
 
 @app.get("/api/stats/yearly")
-def stats_yearly(ledger: int):
+def stats_yearly(ledger: int, user: int = 0):
     _ledger_access(ledger)
-    return dbm.stats_yearly(dbm.connect(), ledger)
+    return dbm.stats_yearly(dbm.connect(), ledger, user)
 
 def _span(_from: str, to: str) -> tuple[str, str]:
     """统计区间（from 含端、to 排他上界——前端 rangeDto 单源转次日）：任一端传空即
@@ -1516,31 +1629,31 @@ def _span(_from: str, to: str) -> tuple[str, str]:
     return _from or "0000-01-01", to or "9999-12-31"
 
 @app.get("/api/stats/trend")
-def stats_trend_range(ledger: int, _from: str = Query("", alias="from"), to: str = ""):
+def stats_trend_range(ledger: int, _from: str = Query("", alias="from"), to: str = "", user: int = 0):
     """任意区间的按月趋势。to 为排他上界（口径见 _span）。"""
     _ledger_access(ledger)
-    return dbm.stats_trend(dbm.connect(), ledger, *_span(_from, to))
+    return dbm.stats_trend(dbm.connect(), ledger, *_span(_from, to), user)
 
 @app.get("/api/stats/range")
-def stats_range(ledger: int, _from: str = Query("", alias="from"), to: str = ""):
+def stats_range(ledger: int, _from: str = Query("", alias="from"), to: str = "", user: int = 0):
     _ledger_access(ledger)
-    return dbm.stats_summary_range(dbm.connect(), ledger, *_span(_from, to))
+    return dbm.stats_summary_range(dbm.connect(), ledger, *_span(_from, to), user)
 
 @app.get("/api/stats/category-range")
 def stats_category_range(ledger: int, _from: str = Query("", alias="from"), to: str = "",
-                         type: str = "expense"):
+                         type: str = "expense", user: int = 0):
     _ledger_access(ledger)
-    return dbm.stats_category_range(dbm.connect(), ledger, *_span(_from, to), type)
+    return dbm.stats_category_range(dbm.connect(), ledger, *_span(_from, to), type, user)
 
-def _attribution_rows(ledger: int, _from: str, to: str) -> list[dict]:
+def _attribution_rows(ledger: int, _from: str, to: str, user: int = 0) -> list[dict]:
     """归属汇总：db.attribution_rows 唯一实现（统计页 /api/stats/attribution、导出 xlsx
     「归属统计」sheet、AI 对话查账 kind=attribution 共用）。to 为排他上界。"""
-    return dbm.attribution_rows(dbm.connect(), ledger, *_span(_from, to))
+    return dbm.attribution_rows(dbm.connect(), ledger, *_span(_from, to), user)
 
 @app.get("/api/stats/attribution")
-def stats_attribution(ledger: int, _from: str = Query("", alias="from"), to: str = ""):
+def stats_attribution(ledger: int, _from: str = Query("", alias="from"), to: str = "", user: int = 0):
     _ledger_access(ledger)
-    return _attribution_rows(ledger, _from, to)
+    return _attribution_rows(ledger, _from, to, user)
 
 @app.get("/api/stats/renqing")
 def stats_renqing(ledger: int):
@@ -1587,7 +1700,7 @@ def _parse_counts(previews: list) -> dict:
 @app.post("/api/import/parse")
 async def import_parse(ledger: int, file: UploadFile = File(...), use_ai: bool = True,
                        template: str = Form("")):
-    _ledger_access(ledger)
+    _ledger_access(ledger, write=True)
     data = await _read_upload(file)
     _upload_guard(file.filename, data)
     def _parse():
@@ -1639,7 +1752,7 @@ class ConfirmIn(BaseModel):
 def import_confirm(ledger: int, body: ConfirmIn):
     """确认导入：单事务见 ib.apply_import（入库 + 归属名单播种原子提交）。
     账本存在性由 _ledger_access 统一把关（系统上下文同样 404，不再此处单独补查）。"""
-    _ledger_access(ledger)
+    _ledger_access(ledger, write=True)
     batch_id = ib.apply_import(dbm.connect(), ledger, body.previews, body.filename, body.source)
     n = dbm.connect().execute("SELECT count FROM import_batches WHERE id=?", (batch_id,)).fetchone()[0]
     _bump_rev()
@@ -1669,7 +1782,7 @@ def repair_preview(ledger: int):
 
 @app.post("/api/repair/apply")
 def repair_apply(ledger: int):
-    _ledger_access(ledger)
+    _ledger_access(ledger, write=True)
     r = ic.repair_apply(dbm.connect(), ledger)
     _bump_rev()
     return r
@@ -1995,7 +2108,7 @@ def list_mappings(ledger: int):
 @app.post("/api/mappings")
 def create_mapping(ledger: int, body: MappingIn):
     """v6：目标必须是已存在的分类（category_id 外键），悬空映射从结构上不可能。"""
-    _ledger_access(ledger)
+    _ledger_access(ledger, write=True)
     if not dbm.top_cat_by_id(dbm.connect(), ledger, body.category_id):
         raise HTTPException(400, "目标分类不存在或不属于当前账本")
     with dbm.connect() as c:
@@ -2219,7 +2332,7 @@ class AiParseIn(BaseModel):
 
 @app.post("/api/ai/parse")
 def ai_parse(ledger: int, body: AiParseIn):
-    _ledger_access(ledger)
+    _ledger_access(ledger, write=True)
     return ai.parse_booking(body.text, ledger, date.today().strftime("%Y-%m-%d"))
 
 async def _save_receipt(file: UploadFile) -> tuple[Path, str]:
@@ -2254,9 +2367,15 @@ def _receipt_owner_pop(name: str) -> None:
     with _receipt_owners_lock:
         _receipt_owners.pop(name, None)
 
+@app.post("/api/receipts/upload")
+async def upload_receipt(file: UploadFile = File(...)):
+    """只存图不识别：编辑弹窗给一笔流水换小票图用。识别结果在那里用不上，识别不出来
+    （或没配视觉模型）也不该挡着换图，更不必为此多花一次视觉调用。"""
+    return {"receipt_path": (await _save_receipt(file))[1]}
+
 @app.post("/api/ai/receipt")
 async def ai_receipt(ledger: int, file: UploadFile = File(...)):
-    _ledger_access(ledger)
+    _ledger_access(ledger, write=True)
     path, rp = await _save_receipt(file)
     result = await asyncio.to_thread(ai.parse_receipt, str(path), ledger)   # 视觉 OCR 秒级网络调用，挪线程池
     if result.get("error"):
@@ -2328,8 +2447,11 @@ def ai_analyze(ledger: int, month: str):
 
 @app.get("/api/ai/chat")
 def ai_chat(ledger: int, q: str):
+    """问 AI / 对话记账。当前用户是只读成员时传 readonly：模型不出记账草稿、直接说明
+    这本账只读（记账写接口本身也会 403，这里只是别让它先出一张确认不了的卡片），查账照常。"""
     _ledger_access(ledger)
-    return _sse(ai.chat(q, ledger))
+    m = _member_row(ledger, _uid())   # 系统上下文（uid 为空）查不到成员行
+    return _sse(ai.chat(q, ledger, readonly=bool(m and m["perm"] == "ro")))
 
 # ---------- 静态资源（小票图） ----------
 
@@ -2405,6 +2527,8 @@ def crop_receipt(path: str = Query(...), body: dict = None):
     if not lids and not _receipt_owner_ok(name):
         raise HTTPException(403, "只能裁剪自己上传的小票")
     _receipt_ledger_gate(name, lids)
+    for led in lids:   # 已入库的图：裁剪会覆写文件，等于改账本数据，只读成员不放行
+        _ledger_access(led, write=True)
     p = config.receipts_dir() / name
     if not p.is_file():
         raise HTTPException(404, "小票不存在")
@@ -2493,7 +2617,7 @@ def _ilink_on_confirmed(bot, creds: dict) -> None:
 @app.post("/api/bot/ilink/qrcode")
 def bot_ilink_qrcode(body: dict):
     """按账本发起扫码(DESIGN 10.6):{ledger, label}——扫哪个账本的码记哪本。
-    权限=目标账本 ACL（A 通道按账本收口，成员可给自己的账本发起绑定）；
+    权限=目标账本的写权限（A 通道按账本收口，读写成员可给自己的账本发起绑定，只读成员不行）；
     模式总开关/白名单仍是应用级配置（admin，MULTIUSER-PLAN §3.3）。"""
     # ledger 必显式：缺省兜底「账本1」在多用户同库下会把绑定静默落到他人账本
     # （bot_core._ledger 同一条不变式）；前端下拉无选中时不发请求
@@ -2506,7 +2630,7 @@ def bot_ilink_qrcode(body: dict):
     if not _id64_ok(ledger):
         raise HTTPException(400, "ledger 超出范围")   # admin/系统上下文不走 _ledger_access，超界 id 只会在扫码回调 OverflowError
     if _is_member():
-        _ledger_access(ledger)
+        _ledger_access(ledger, write=True)
     # 入口闸:直连未开启不发票,网关/关闭模式下扫码无意义(回调还有出口闸兜底)
     if bot_core._cfg().get("mode") != "direct":
         raise HTTPException(400, "微信扫码未开启：请先把模式切到「微信扫码」再生成二维码")

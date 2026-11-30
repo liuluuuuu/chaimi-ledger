@@ -3,7 +3,7 @@
 A 通道（bot_ilink iLink 直连）只调 handle()；
 CLI：python bot_core.py 直接交互联调（bypass_auth），不依赖任何外部通道。
 记账确认模式（设置页 bot.confirm_mode 开关）：reply=识别进草稿等「确认」入库（默认）；
-auto=识别即直接入库（错账靠「撤销/撤销N笔」兜底；金额无效/入库异常的笔留草稿等「确认」，
+auto=识别即直接入库（错账靠「撤销/撤销N笔」兜底；金额无效/入库异常/疑似重复的笔留草稿等「确认」，
 其后新记的账与之并入同批入库）。
 会话三态（per user，内存，TTL 30 分钟）：draft 草稿 / query 最近查询列表 /
 del_pending 两步删除确认（待删 id 列表：单笔 1 个 /「撤销N笔」批量 N 个）——指令用词互不冲突，可与草稿态共存。
@@ -144,7 +144,8 @@ def _fmt_item(no: int, it: dict) -> str:
     主行 = 序号. 名称 符号金额(−支出/+收入/转账无符号,小票🧾随金额)；
     副行 = 日期 · 备注 · 商户 · 分类 · 账户。副行另起一行且不缩进——
     行首空格会被微信按 Markdown 续行合并,导致"金额后没有换行"。
-    dup_hint（db.dup_hints 注记）行尾附 ⚠️ 疑似重复提示。"""
+    dup_hint（db.dup_hints 注记）的疑似重复提示另起一行写在该笔下面——接在名称行尾
+    会把一行挤得很长，手机上要折成好几行才看到（用户要求换行）。"""
     t = _rowget(it, "type") or "expense"
     head = _tx_name(it)
     note = _rowget(it, "note") or ""
@@ -158,14 +159,15 @@ def _fmt_item(no: int, it: dict) -> str:
     if _rowget(it, "receipt_path"):
         amt += " 🧾"
     line1 = (f"{no}. " if no else "") + f"{head} {amt}"
+    warn = ""
     dh = _rowget(it, "dup_hint")
     if isinstance(dh, dict):
         if dh.get("kind") == "db":
-            line1 += f" ⚠️同日同额已记「{(dh.get('of') or {}).get('name', '')}」"
+            warn = f"⚠️ 同日同额已记「{(dh.get('of') or {}).get('name', '')}」"
         elif dh.get("kind") == "batch":
-            line1 += f" ⚠️与第{dh.get('no')}笔重复"
+            warn = f"⚠️ 与第{dh.get('no')}笔重复"
     sub_line = " · ".join(x for x in sub if x)
-    return line1 + (f"\n{sub_line}" if sub_line else "")
+    return line1 + (f"\n{sub_line}" if sub_line else "") + (f"\n{warn}" if warn else "")
 
 def _rows_block(rows: list, start: int) -> str:
     """流水行批量渲染：start=起始序号(草稿从 1 计,翻页按页偏移)。"""
@@ -212,12 +214,12 @@ def _draft_reply(s: dict, title: str = "") -> str:
     n = len(items)
     dup = any(isinstance(it.get("dup_hint"), dict) for it in items)
     return (f"{title or f'识别到 {n} 笔，请确认'}：\n" + _rows_block(items, 1) +
-            ("\n⚠️ 标 ⚠️ 的笔疑似与已记流水重复，回复「查看」显示重复流水" if dup else "") +
+            ("\n带 ⚠️ 提示的笔疑似与已记流水重复，回复「查看」显示已记的那笔" if dup else "") +
             f"\n回复「确认」记入 {n} 笔 · 「丢弃」取消 · 有误直接说（如「金额改为30」）")
 
 def _help(auto: bool = False) -> str:
     return ("🤖 柴米记账助手\n"
-            "· 记账：直接说，如「午饭25 打车13」，小票直接拍照发来\n"
+            "· 记账：直接说，如「午饭25 打车13」；发小票或购物订单截图也行，一屏多单可一次记多笔\n"
             + ("· 已开直接入库：记错回「撤销」或「撤销N笔」整批撤\n" if auto
                else "· 草稿确认中：确认 / 丢弃，改字段直接说\n")
             + "· 查账：如「上周餐饮多少钱」「本月花了多少」；「餐饮明细」看分类流水，「对应明细」看区间流水\n"
@@ -265,15 +267,17 @@ def _handle(text: str, user: str, image_path: str | None,
     s = _session(user, ledger)
     auto = cfg.get("confirm_mode") == "auto"   # 记账确认开关：auto=识别即入库（见模块注释）
 
-    # 1) 删除确认（PENDING_DELETE）：只认「确认删除/取消删除」，其余任何消息当场取消挂起。
-    #    放在最前且就地取消——此前只在落到末尾分支才取消，草稿指令/翻页/撤销/月报/帮助/
-    #    小票都提前 return 把它留着，30 分钟内一句迟到的「确认删除」会删掉早已遗忘的旧清单。
-    #    （「确认删除」与草稿的「确认」是不同整句，先判不会误吞草稿指令）
+    # 1) 删除确认（PENDING_DELETE）：认「确认删除/取消删除」；没有草稿时，草稿的那组「确认/取消」
+    #    也算（它们没有别的含义，只能是冲着这张确认卡来的——真机上回「确认」被当成新消息走了对话，
+    #    再回「确认删除」已是「没有待确认的删除」）。有草稿时仍只认整句，免得把草稿的「确认」当成删除。
+    #    其余任何消息当场取消挂起，放在最前且就地取消——此前只在落到末尾分支才取消，草稿指令/翻页/
+    #    撤销/月报/帮助/小票都提前 return 把它留着，30 分钟内一句迟到的「确认删除」会删掉早已遗忘的旧清单。
+    bare = not s.get("draft")
     if s.get("del_pending"):
-        if _RE_DEL_OK.match(text):
+        if _RE_DEL_OK.match(text) or bare and _RE_OK.match(text):
             return _do_delete(s, ledger)
         s["del_pending"] = None
-        if _RE_DEL_NO.match(text):
+        if _RE_DEL_NO.match(text) or bare and _RE_DROP.match(text):
             return "已取消删除"
     elif _RE_DEL_OK.match(text):
         return "没有待确认的删除（已取消或已过期），请重新发起。"
@@ -338,64 +342,73 @@ def _commit(s: dict, ledger: int, items: list, attribution: str, text: str,
     全坏不入库、整单留草稿指引改金额（放行必抛，「确认」原地死循环）；部分坏→好笔入库、
     坏笔留草稿续期（连同 receipt_path：改金额的指引才可执行，小票也不成孤儿）。
     入库异常事务已回滚，整单留草稿（输入与小票引用不丢），重发「确认」即可。
-    auto=直接入库：没有确认前的人工闸，疑似重复（dup_hint）入库后如实附注。"""
-    good = [it for it in items if _amt_ok(it)]
-    bad = [it for it in items if not _amt_ok(it)]
+    auto=直接入库，但疑似重复的笔（dup_hint）不直接入库：与坏笔一起留在草稿，回复里列出
+    等用户「确认」——同一张图重发、截图拍重叠、同一句话说两遍都会命中，直接入库等于把
+    重复账记实（用户要求：不直接记入，回复确认后再记入）。"""
+    good, bad, dup = [], [], []
+    for it in items:
+        (bad if not _amt_ok(it)
+         else dup if auto and isinstance(it.get("dup_hint"), dict)
+         else good).append(it)
     fix = "说「第 1 笔金额改为30」修正后回复「确认」，或「丢弃」放弃"   # 留草稿的坏笔从第 1 笔起编号
-    if not good:
+    if not good and not dup:
         _set_draft(s, items, text)
         return f"⚠️ {len(bad)} 笔金额均为 0/无效，无法入库，已留在草稿：{fix}。"
     s["draft"] = None
-    try:
-        # 分类在插入时按名重新注记（不沿用草稿期 id：期间分类可能被删改，旧 id 外键必败），
-        # 整批一次取行——与 AI 条目规范化同一解析单源；放 try 内，查库失败同样留草稿
-        ai._cat_ids(ledger, good)
-        with dbm.connect() as c:
-            for it in good:
-                ttype = it.get("type") if it.get("type") in dbm.TX_TYPES else "expense"
-                d = it.get("date") or _today()
-                cid = it["category_id"]
-                # name/note 的文本截断在 insert_tx 写库单点完成（与 App 写入同一道）
-                dbm.insert_tx(
-                    c, ledger, type=ttype, amount=int(it["amount"]),
-                    category_id=cid,
-                    account_id=it.get("account_id"),
-                    date=d,
-                    name=it.get("name") or "",
-                    note=it.get("note") or "",
-                    receipt_path=it.get("receipt_path"),
-                    tags=({"attribution": attribution} if attribution else None),
-                    source="bot",
-                    # 与 App 提交同口径（AI 解析分类+用户确认）：打 manual_cat——
-                    # 同一语义此前 App 打标、bot 不打，修复可翻 bot 确认行的分类
-                    manual_cat=bool(cid),
-                    # time_source:AI 记一笔时间规则——date 带 HH:MM(时段/时刻映射)记 "ai",
-                    # 纯日期记 "none"(显示层据此只显日期,norm_date 补的当前时刻不展示)
-                    ai_meta={"via": "bot", "chat_text": (text or "")[:200],
-                             "time_source": "ai" if len(d) > 10 else "none"})
-    except Exception as e:
-        _set_draft(s, items, text)
-        applog.get("bot-core").warning(f"入库失败(已留草稿): {type(e).__name__}: {e}")
-        return "⚠️ 入库失败，已留在草稿，请稍后回复「确认」重试。"
-    _bump()
-    dup = sum(isinstance(it.get("dup_hint"), dict) for it in good) if auto else 0
-    # 单笔只给「撤销」：「撤销1笔」同义却多一道两步确认，并列反而误导
-    undo = "「撤销」删最近一笔" + (f" · 「撤销{len(good)}笔」整批撤" if len(good) > 1 else "")
-    msg = f"✅ 已记入 {len(good)} 笔" + (f"（{dup} 笔疑似与已记流水重复，请核对）" if dup else "")
-    if auto:
-        # 没有草稿卡可对照，好笔明细列进回复（行格式与草稿卡同款），单笔多笔一致——
-        # 单笔只回一行时，核对金额/分类得去 App 翻流水
-        msg += f"：\n{_rows_block(good, 1)}\n{undo}"
-    else:
-        msg += f" · {undo}"
-    if bad:
-        _set_draft(s, bad, text)
-        # auto 下坏笔同样列行（否则「第 1 笔改金额」无从对照）；reply 模式草稿卡就在上一条，只提示
-        if auto:
-            msg += f"\n❌ 另 {len(bad)} 笔金额无效未入库，已留在草稿：\n{_rows_block(bad, 1)}\n{fix}"
-        else:
-            msg += f"\n（另 {len(bad)} 笔金额无效未入库，已留在草稿：{fix}）"
-    return msg
+    parts = []
+    if good:
+        try:
+            # 分类在插入时按名重新注记（不沿用草稿期 id：期间分类可能被删改，旧 id 外键必败），
+            # 整批一次取行——与 AI 条目规范化同一解析单源；放 try 内，查库失败同样留草稿
+            ai._cat_ids(ledger, good)
+            with dbm.connect() as c:
+                for it in good:
+                    ttype = it.get("type") if it.get("type") in dbm.TX_TYPES else "expense"
+                    d = it.get("date") or _today()
+                    cid = it["category_id"]
+                    # name/note 的文本截断在 insert_tx 写库单点完成（与 App 写入同一道）
+                    dbm.insert_tx(
+                        c, ledger, type=ttype, amount=int(it["amount"]),
+                        category_id=cid,
+                        account_id=it.get("account_id"),
+                        date=d,
+                        name=it.get("name") or "",
+                        note=it.get("note") or "",
+                        receipt_path=it.get("receipt_path"),
+                        tags=({"attribution": attribution} if attribution else None),
+                        source="bot",
+                        # 与 App 提交同口径（AI 解析分类+用户确认）：打 manual_cat——
+                        # 同一语义此前 App 打标、bot 不打，修复可翻 bot 确认行的分类
+                        manual_cat=bool(cid),
+                        # time_source:AI 记一笔时间规则——date 带 HH:MM(时段/时刻映射)记 "ai",
+                        # 纯日期记 "none"(显示层据此只显日期,norm_date 补的当前时刻不展示)
+                        ai_meta={"via": "bot", "chat_text": (text or "")[:200],
+                                 "time_source": "ai" if len(d) > 10 else "none"})
+        except Exception as e:
+            _set_draft(s, items, text)
+            applog.get("bot-core").warning(f"入库失败(已留草稿): {type(e).__name__}: {e}")
+            return "⚠️ 入库失败，已留在草稿，请稍后回复「确认」重试。"
+        _bump()
+        # 单笔只给「撤销」：「撤销1笔」同义却多一道两步确认，并列反而误导
+        undo = "「撤销」删最近一笔" + (f" · 「撤销{len(good)}笔」整批撤" if len(good) > 1 else "")
+        # auto 没有草稿卡可对照，好笔明细列进回复（行格式与草稿卡同款），单笔多笔一致——
+        # 单笔只回一行时，核对金额/分类得去 App 翻流水；reply 模式草稿卡就在上一条
+        head = f"✅ 已记入 {len(good)} 笔"
+        parts.append(f"{head}：\n{_rows_block(good, 1)}\n{undo}" if auto else f"{head} · {undo}")
+    if bad or dup:
+        # 坏笔排在重复笔前面：上面「第 1 笔金额改为30」的编号才对得上草稿
+        _set_draft(s, bad + dup, text)
+        if dup:
+            parts.append(f"⚠️ {len(dup)} 笔疑似与已记流水重复，未记入：\n{_rows_block(dup, len(bad) + 1)}\n"
+                         "回复「确认」记入 · 「丢弃」放弃 · 「查看」对照已记流水")
+        if bad:
+            if auto and not dup:
+                # auto 下坏笔列行（否则「第 1 笔改金额」无从对照）
+                parts.append(f"❌ 另 {len(bad)} 笔金额无效未入库，已留在草稿：\n{_rows_block(bad, 1)}\n{fix}")
+            else:
+                # reply 模式的草稿卡、上面重复清单的编号里都看得到坏笔，只提示
+                parts.append(f"（另 {len(bad)} 笔金额无效未入库，已留在草稿：{fix}）")
+    return "\n".join(parts)
 
 
 def _confirm(s: dict, ledger: int, attribution: str = "") -> str:
@@ -410,26 +423,30 @@ def _pending(s: dict) -> list:
 
 def _receipt(s: dict, ledger: int, image_path: str,
              attribution: str = "", auto: bool = False) -> str:
-    """小票图片 → parse_receipt → 开草稿 / 并入当前草稿（连拍多张场景）；auto 直接入库。"""
-    out = ai.parse_receipt(image_path)
+    """图片（小票 / 订单列表截图）→ parse_receipt → 开草稿 / 并入当前草稿（连拍多张场景）；
+    auto 直接入库。一张图可识别出多笔，逐笔成条；图里没记的订单（未付款、已取消等）在回复里说明。
+    小票文件只挂第一笔——与 App 同口径：流水与小票文件一对一（删一笔即删它的图），多笔共用
+    同一个文件会让其余几笔的图跟着消失。"""
+    out = ai.parse_receipt(image_path, ledger)   # 带 ledger：可用分类用该账本清单（自建分类可被选中）
     if out.get("error"):
         unlink_receipt(image_path)   # 识别失败的图片不留草稿,文件直接清理(防孤儿)
         return f"⚠️ {out['error']}"
-    it = {"type": out.get("type") or "expense",
-          "amount": yuan_to_cents(out.get("amount")) or 0,   # 元→分（parse_receipt 返回元；全库换算单点）
-          "category_name": out.get("category_name") or "", "account": "", "account_id": None,
-          "date": out.get("date") or _today(),
-          "name": out.get("name") or "小票", "note": out.get("note") or "",
-          # 入库约定与 App 一致:存 "receipts/文件名"(viewReceipt 按相对 URL 取图)。
-          # parse_receipt 不回传该字段,由本函数从落盘路径补齐(server /api/ai/receipt 同款)
-          "receipt_path": "receipts/" + Path(image_path).name}
+    # 入库约定与 App 一致:存 "receipts/文件名"(viewReceipt 按相对 URL 取图)。
+    # parse_receipt 不回传该字段,由本函数从落盘路径补齐(server /api/ai/receipt 同款)
+    rp = "receipts/" + Path(image_path).name
+    # 在识别出的条目上覆盖机器人入库要用的字段；同日同额的重复提示（dup_hint）原样带过来
+    items = [{**it, "amount": yuan_to_cents(it["amount"]) or 0,   # 元→分（全库换算单点）
+              "account": "", "account_id": None, "name": it["name"] or "小票",
+              "receipt_path": rp if i == 0 else None}
+             for i, it in enumerate(out["items"])]
+    note = f"\n{out['skipped']}" if out["skipped"] else ""
     if auto:
-        return _commit(s, ledger, _pending(s) + [it], attribution, "小票", auto=True)
+        return _commit(s, ledger, _pending(s) + items, attribution, "小票", auto=True) + note
     if s.get("draft"):
-        _set_draft(s, s["draft"]["items"] + [it], s["draft"]["text"])
-        return _draft_reply(s)
-    _set_draft(s, [it], "小票")
-    return _draft_reply(s, "小票识别结果，请确认")   # 首张:App 同款标题;追加时用统一草稿卡
+        _set_draft(s, s["draft"]["items"] + items, s["draft"]["text"])
+        return _draft_reply(s) + note
+    _set_draft(s, items, "小票")
+    return _draft_reply(s, "小票识别结果，请确认") + note   # 首张:App 同款标题;追加时用统一草稿卡
 
 def _undo_rows(ledger: int, attribution: str, limit: int) -> list:
     """可撤销流水整行（时间倒序前 limit 条，TX_COLS 连分类/账户名）——单笔撤销与
@@ -494,7 +511,7 @@ def _ask_undo_n(s: dict, ledger: int, n_raw: str, attribution: str) -> str:
     less = "" if len(rows) == n else f"（24 小时内可撤销的只有 {len(rows)} 笔）"
     more = f"\n…等共 {len(rows)} 笔" if len(rows) > 10 else ""
     return (f"⚠️ 确认撤销最近 {len(rows)} 笔{less}：\n" + _rows_block(rows[:10], 1) + more +
-            "\n回复「确认删除」执行 · 「取消删除」放弃")
+            "\n" + _del_hint(s))
 
 def _remove_tx(tid: int) -> None:
     """删行 + 解除退款关联 + 清小票文件（撤销/两步删除共用）。"""
@@ -744,8 +761,12 @@ def _ask_delete(s: dict, ledger: int, tid: int) -> str:
         return _TX_NOT_FOUND
     s["del_pending"] = [tid]   # 单笔=1 元素列表：与「撤销N笔」批量同态，_do_delete 不分叉
     s["del_ts"] = _now()
-    return (f"⚠️ 确认删除：{_fmt_item(0, row)} ?\n"
-            "回复「确认删除」执行 · 「取消删除」放弃")
+    return f"⚠️ 确认删除：{_fmt_item(0, row)} ?\n" + _del_hint(s)
+
+def _del_hint(s: dict) -> str:
+    """删除确认卡的尾注，与 handle 认哪些确认词同一口径：没有草稿时「确认」「取消」没有歧义；
+    有草稿时这两个词是草稿指令，只能用整句区分。"""
+    return "回复「确认删除」执行 · 「取消删除」放弃" if s.get("draft") else "回复「确认」执行 · 「取消」放弃"
 
 def _do_delete(s: dict, ledger: int) -> str:
     """「确认删除」执行：单笔与「撤销N笔」批量同一收口——确认间隙被并发删掉的

@@ -71,14 +71,14 @@ async function loadTx(){
       q.set("to", rangeDto(r));
     }
   }
-  let r = await api("/api/transactions?"+q);
+  let r = await scopeApi("/api/transactions?"+q);
   if(!txGen.isCurrent(seq)) return;   // 期间又发起了新 loadTx（切月/范围/账本）：本响应已过期
   // 会停在不存在的页上，指示器出现「N 笔 · 第 X 页」却列空——回拉到末页重查一次
   let pages = Math.max(1, Math.ceil(r.total / (r.page_size || 50)));
   if(txPageNo > pages){
     txPageNo = pages;
     q.set("page", txPageNo);
-    r = await api("/api/transactions?"+q);
+    r = await scopeApi("/api/transactions?"+q);
     if(!txGen.isCurrent(seq)) return;
   }
   txPages = pages;
@@ -139,13 +139,16 @@ async function txPage(d){
 }
 
 /* ===== 上滑收起汇总条（所有可滚动页面通用） =====
-   各页滚动容器（流水=#txList、AI=消息区/工作台、其余=.page.on 自身内部滚动）滚动
-   1:1 驱动 #gsum 高度：汇总随内容上滑收起（跟手无补间），收到底后顶栏只余范围条，
-   滚回顶部展开复位。事件用捕获挂在 document（scroll 不冒泡但捕获能拦到所有子孙
-   容器），apply 只按当前页 scroller 取值——其余容器（弹窗 body 等）滚动自然无效；
-   顶栏整体隐藏/无汇总的页（人情/导入/设置）量到高度 0 自动跳过。页切经
-   core.showPage 先复位再按保留的滚动位对齐（无跳变）。 */
-let _sumBase = 0;   // 汇总条展开态自然高度（首次收起前实测；回顶/换页清零重测）
+   当前页的滚动容器（流水=#txList、AI=消息区或工作台、其余=.page.on）每往上滚 1px，
+   #gsum 就收起 1px，收完为止；滚回顶部、切页时复位。scroll 不冒泡，所以在 document 上
+   捕获统一处理，只按当前页的滚动容器取值；没有汇总条的页量到高度 0，自动跳过。
+
+   汇总条和滚动区是上下相邻的 flex 行：汇总条收起多少，滚动区就长高多少，可滚距离会跟着
+   变短，内容只比一屏多一点时滚到一半就被浏览器夹回去，页面来回跳。所以收起多少，就给
+   滚动区的 padding-top 加多少，可滚距离自始至终不变，内容移动的距离等于滚动距离。 */
+let _sumS = 0;       // 汇总条展开时的高度
+let _sumSc = null;   // 正在补 padding-top 的滚动容器
+let _sumPad = 0;     // 它原来的 padding-top
 function _pageScroller(){
   const p = document.body.dataset.page;
   if(p === "list") return document.getElementById("txList");
@@ -157,25 +160,28 @@ function _pageScroller(){
   return document.querySelector(".page.on");
 }
 function sumbarCollapseReset(){
-  const g = document.getElementById("gsum");
-  if(g){ g.style.height = ""; g.classList.remove("sum-pin"); }
-  _sumBase = 0;
+  document.getElementById("gsum").style.height = "";
+  if(_sumSc) _sumSc.style.paddingTop = "";
+  _sumS = 0; _sumSc = null;
 }
 function sumbarCollapseApply(){
-  const g = document.getElementById("gsum");
-  const sc = _pageScroller();
-  if(!g || !sc) return;
-  const st = sc.scrollTop;
-  if(st <= 0){ sumbarCollapseReset(); return; }
-  if(g.classList.contains("sum-pin")) return;   // 已收起：保持 0（自然高度不可测）
-  if(!_sumBase){
-    _sumBase = g.offsetHeight;                  // 展开态实测（含子级 margin，BFC 已收住）
-    if(!_sumBase) return;                       // 该页无汇总（顶栏隐藏/未渲染）
+  const g = document.getElementById("gsum"), sc = _pageScroller();
+  if(!sc) return;
+  if(sc !== _sumSc){   // 换了滚动容器（切页、AI 页工作台⇄消息区）：上一个的补偿撤掉，记下这一个原来的 padding-top
+    sumbarCollapseReset();
+    _sumSc = sc;
+    _sumPad = parseFloat(getComputedStyle(sc).paddingTop);
   }
-  const h = Math.max(0, _sumBase - st);
-  g.style.height = h + "px";
-  g.classList.toggle("sum-pin", h === 0);
+  if(sc.scrollTop <= 0){ sumbarCollapseReset(); return; }
+  if(!_sumS) _sumS = g.offsetHeight;   // 展开时量一次；量到 0 说明这一页没有汇总条
+  if(!_sumS) return;
+  const c = Math.min(_sumS, sc.scrollTop);
+  g.style.height = (_sumS - c) + "px";
+  sc.style.paddingTop = (_sumPad + c) + "px";
 }
+/* 复位后按当前页的滚动位置重新对齐，切页、窗口尺寸变化、AI 页退出对话态共用。
+   窗口尺寸变化后要重新对齐：断点一换，padding-top 的基准就变了 */
+function sumbarCollapseSync(){ sumbarCollapseReset(); sumbarCollapseApply(); }
 document.addEventListener("scroll", sumbarCollapseApply, { capture: true, passive: true });
 /* 导出页区间参数（小票 zip / CSV / xlsx 三口共用）：只拼已选端 */
 function expRangeParams(){
@@ -323,7 +329,7 @@ function renderDetail(items, sums){
     : "";
   const headText = `支出 ${fmt(e)} · 收入 ${fmt(i)}` + (rf > 0 ? ` · 退款 ${fmt(rf)}` : "");
   $("#daySummary").innerHTML = headHtml;
-  return `<div class="sub" style="margin-bottom:6px">${headText} · 点击编辑</div>` +
+  return `<div class="sub" style="margin-bottom:6px">${headText}<span class="ro-hide"> · 点击编辑</span></div>` +
     (items.filter(x=>!absorbed.has(x.id)).map(txRow).join("") || '<div class="sub">暂无流水</div>');
 }
 const dayGen = makeSeq();   // 明细弹窗请求代数（makeSeq 单源）：连开下一份明细/切账本触发 dayRefresh 时，
@@ -356,8 +362,8 @@ async function fillDayDetail(fetcher, keep=false){   // 明细弹窗统一取数
 async function showDay(dd, refresh){
   dayRefresh = () => showDay(dd, true);
   if(!refresh) showDetail(`${(+dd.slice(5,7))}月${(+dd.slice(8))}日 流水`, '<div class="sub">加载中…</div>',
-    `<button class="btn btn-pri" style="width:100%" onclick="openAdd('${dd}')">＋ 记一笔</button>`);
-  await fillDayDetail(()=>api(`/api/transactions?ledger=${lid()}&from=${dd}&to=${nextDayStr(dd)}&page=1&page_size=100`), refresh);
+    `<button class="btn btn-pri" style="width:100%" onclick="openAdd('${dd}')">＋ 记一笔</button>`);   // 容器 #dayActions 带 ro-hide：只读账本整块不显示
+  await fillDayDetail(()=>scopeApi(`/api/transactions?ledger=${lid()}&from=${dd}&to=${nextDayStr(dd)}&page=1&page_size=100`), refresh);
 }
 /* 图表/卡片下钻：拉流水明细 */
 async function showTxDetail(title, params, refresh){
@@ -366,7 +372,7 @@ async function showTxDetail(title, params, refresh){
   // to 一律排他上界（调用方经 rangeDto/nextDayStr 单源转换），与统计/导出同口径
   const q = new URLSearchParams({ledger:lid(), page:1, page_size:100});
   for(const [k, v] of Object.entries(params)) q.set(k, v);
-  await fillDayDetail(()=>api("/api/transactions?"+q), refresh);
+  await fillDayDetail(()=>scopeApi("/api/transactions?"+q), refresh);
 }
 function showMonthDetail(month, type){
   const to = nextMonthFirst(month);
@@ -388,7 +394,7 @@ async function showCategoryDetail(catName, range, type, refresh){
   // 未分类桶按 flow 侧过滤（type=支出/收入）：桶在饼图按 flow 分桶，不带 type 会连
   // 未分类的收入/转账行一起列出，下钻集合大于桶集合
   const typeQ = top === -1 ? `&type=${flow}` : "";
-  await fillDayDetail(()=>api(`/api/transactions?ledger=${lid()}&from=${rg.from}&to=${encodeURIComponent(rangeDto(rg))}`
+  await fillDayDetail(()=>scopeApi(`/api/transactions?ledger=${lid()}&from=${rg.from}&to=${encodeURIComponent(rangeDto(rg))}`
     + `${typeQ}&category=${top}&page=1&page_size=500`), refresh);
 }
 function openAdd(dateStr){   // 新增交易：预填日期（日历日视图传入 dd），类型默认支出
@@ -514,6 +520,7 @@ window.addEventListener("resize", ()=>{
   // 不无条件 closeRefundDD：会夺走聚焦中搜索框的焦点、输入法立即收起
   positionRefundDD();
   syncScopeChips();   // 宽度变化重估范围条横向滚动渐隐提示（幂等）
+  sumbarCollapseSync();   // 汇总条收起态按新尺寸重新对齐（见 sumbarCollapseSync 注释）
   // 窗口变宽回到常驻侧栏布局时，清掉抽屉推挤状态（断点复用 core.js 的 mobileMQ，与 CSS 同口径）
   if(!mobileMQ.matches){ $("#sidebar").classList.remove("open"); $("#sideMask").classList.remove("on"); $(".main").classList.remove("pushed"); }
 });

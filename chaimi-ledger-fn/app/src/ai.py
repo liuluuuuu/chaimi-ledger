@@ -374,6 +374,12 @@ BOOKING_SYSTEM = (
 )
 
 
+def _top_cat_names(ledger_id: int) -> str:
+    """账本一级分类清单串（顿号连接）——提示词「可用分类」单源：文字记账与小票识别共用。"""
+    return "、".join(r["name"] for r in dbm.connect().execute(
+        "SELECT name FROM categories WHERE ledger_id=? AND parent_id IS NULL", (ledger_id,)))
+
+
 def _booking_context(ledger_id: int) -> tuple[str, str, str]:
     """记账上下文：一级分类清单 + 可用账户清单 + 最近 50 条备注→分类少样本（parse_booking 与 chat 共用）。"""
     conn = dbm.connect()
@@ -381,12 +387,9 @@ def _booking_context(ledger_id: int) -> tuple[str, str, str]:
         "SELECT note, c.name FROM transactions t LEFT JOIN categories c ON t.category_id=c.id "
         "WHERE t.ledger_id=? AND t.note != '' ORDER BY t.id DESC LIMIT 50", (ledger_id,)).fetchall()
     few = chr(10).join(f"{s['note']}→{s['name']}" for s in samples if s["name"])
-    cats = conn.execute(
-        "SELECT name FROM categories WHERE ledger_id=? AND parent_id IS NULL", (ledger_id,)).fetchall()
     accs = conn.execute(
         "SELECT name FROM accounts WHERE ledger_id=? ORDER BY sort, id", (ledger_id,)).fetchall()
-    return ("、".join(c["name"] for c in cats),
-            "、".join(a["name"] for a in accs), few)
+    return (_top_cat_names(ledger_id), "、".join(a["name"] for a in accs), few)
 
 
 def _member_roster(conn, ledger_id: int) -> str:
@@ -522,20 +525,29 @@ def _time_fix(text: str, it: dict):
 _INCOME_ONLY = tuple(set(dbm.INCOME_CATEGORIES) - set(dbm.EXPENSE_CATEGORIES))
 
 
-def _kw_fallback_category(it: dict) -> None:
-    """条目缺分类名时的关键词兜底（离线正则兜底 / LLM 漏给分类共用）：词典先行
-    （TOP_KEYWORD_LEXICON 与账单导入同源），随后三条口语规则补语境，均只对支出生效：
+def _kw_fallback_category(it: dict, lexicon_first: bool = False) -> None:
+    """条目没有可用分类名时用关键词补位（离线正则兜底 / LLM 漏给分类或只给了「其他」共用）：
+    词典先行（TOP_KEYWORD_LEXICON 与账单导入同源），随后三条口语规则补语境，均只对支出生效：
     ① 就餐动词：「吃/喝」开头是就餐——食材判日用/判不到的都进餐饮（吃鱼/喝汤），
       药/保健/补品类进医疗（吃药不进餐饮）；
     ② 苹果/小米歧义：词典不收裸词，小额按食材、大额（≥500 元）按手机型号；
     ③ 收入翻转：判出收入专属分类（年终奖/兼职/理财…）→ 翻成收入，不留
-      「支出条目挂收入分类」的空标签。"""
-    if it.get("category_name"):
+      「支出条目挂收入分类」的空标签。
+    「没有可用分类名」有三种：没给；只给了「其他/其他收入」（没选时的落点，视同没给——用户定的
+    口径，导入的 AI 兜底同此）；图片记账（lexicon_first=True）给的任何分类——词典认出的分类优先于它，
+    和账单导入同一顺序：停车归爱车养车、五金归日用百货这类约定，只拿到分类名的视觉模型不知道
+    （真机上它把停车费归了加油充电、五金归了其他）。
+    条目原本带着分类名（哪怕是落点）时，模型已经看清了收支方向：词典没认出、或认出的是收入类而
+    这一行是支出（如「利息」），都不动它，也不翻转；口语规则②③因此只在原本没有分类名时生效。"""
+    given = str(it.get("category_name") or "")
+    is_exp = it.get("type", "expense") == "expense"
+    if given and given != dbm.FALLBACK_TOP["expense" if is_exp else "income"] and not lexicon_first:
         return
     import import_bill as ib
     name = str(it.get("name") or "")
     kw = ib._top_by_keyword(f"{name} {it.get('note','')}", it.get("amount"))
-    is_exp = it.get("type", "expense") == "expense"
+    if given and (kw is None or is_exp and kw in _INCOME_ONLY):
+        return
     if is_exp and name[:1] in ("吃", "喝"):
         if any(w in name for w in ("药", "保健", "补", "钙", "维")):
             kw = "医疗健康"
@@ -960,17 +972,17 @@ def _attribution_tool(conn, ledger_id: int, dfrom: str, dto: str,
 
 def _budget_tool(conn, ledger_id: int, rng: str,
                  dfrom: str, dto: str, label: str) -> dict:
-    """预算进度：ledgers.budget 为月预算（分），区间预算=月预算×月数（与设置页折算一致），
+    """预算进度：ledgers.budget 为月预算（分），区间预算=月预算×月数（与账户页折算一致），
     range=all 不折算只报净支出。percent 是进度百分比（0-100），非分值，不在金额白名单。"""
     budget = conn.execute("SELECT budget FROM ledgers WHERE id=?",
                           (ledger_id,)).fetchone()["budget"]
     spend = dbm.stats_summary_range(conn, ledger_id, dfrom, dto)["net_expense"]
     months = {"month": 1, "year": 12, "all": 0}.get(rng)
-    if months is None:   # custom：按区间覆盖的自然月数（db.range_months 单源，与设置页共用）
+    if months is None:   # custom：按区间覆盖的自然月数（db.range_months 单源，与账户页共用）
         months = dbm.range_months(dfrom, dto)
     out = {"label": label, "spend": spend, "budget_monthly": budget}
     if not budget:
-        out["note"] = "未设置月预算（设置页可配置）；spend 为该区间净支出"
+        out["note"] = "未设置月预算（在应用的「账户」页设置）；spend 为该区间净支出"
         return out
     if months:
         total = budget * months   # budget/months 均非零（上方已挡），total 恒正
@@ -978,7 +990,7 @@ def _budget_tool(conn, ledger_id: int, rng: str,
                    percent=float(round(spend * 100 / total)),
                    note="budget_monthly=月预算，budget_total=月预算×月数；remaining<0 即超支")
     else:
-        out["note"] = "「全部」范围不按预算折算（与设置页一致），仅报区间净支出"
+        out["note"] = "「全部」范围不按预算折算（与账户页一致），仅报区间净支出"
     return out
 
 
@@ -1112,16 +1124,22 @@ def _date_anchor() -> str:
             "问周/区间/最近N天时用 range=custom（from/to 用上面的日期，含当天），不要自己算日期。")
 
 
-def _chat_system(ledger_id: int) -> str:
+def _chat_system(ledger_id: int, readonly: bool = False) -> str:
     """对话查账 system prompt（_chat_llm 专用，独立成函数只为把 40 行路由/纪律文案
-    挪出主循环体；取数失败抛异常由调用方转 error 事件）。"""
+    挪出主循环体；取数失败抛异常由调用方转 error 事件）。
+    readonly=当前用户对账本只有只读权限：记账那条规则改成直接说明，不出草稿。"""
     cat_list, acc_list, few = _booking_context(ledger_id)
     attr_list = _member_roster(dbm.connect(), ledger_id)
     nl = chr(10)
+    book_rule = (
+        "1) 记账（在描述已发生的消费/收入/转账，如「今天早餐5块」）→ 调用 create_transactions 整理成条目草稿；"
+        "不要自己写记账结果文字，也不要声称已经记好账（确认由用户在前端卡片上完成）。"
+        if not readonly else
+        "1) 用户描述消费/收入/转账想记账时：这个用户对账本只有只读权限，不能记账，不要调用任何工具，"
+        "只用一句话回答：这本账是别人共享给你的只读账本，不能在这里记账，需要记账请找账本所有者把权限改成读写。")
     return (
         "你是记账助手，先判断用户这句话是记账还是查账：" + nl +
-        "1) 记账（在描述已发生的消费/收入/转账，如「今天早餐5块」）→ 调用 create_transactions 整理成条目草稿；"
-        "不要自己写记账结果文字，也不要声称已经记好账（确认由用户在前端卡片上完成）。" + nl +
+        book_rule + nl +
         "2) 查账（在问花销/收入/统计）→ 必须先调用 query_stats 拿到数据，再按问题的时间范围用自然语言回答，"
         "金额单位元；禁止不查就回答数字。" + nl +
         "查账时间范围不预设，按用户问题解析：整月/某月/上月用 range=month，某年/去年用 range=year，"
@@ -1154,10 +1172,11 @@ def _chat_system(ledger_id: int) -> str:
         "用户历史记账习惯（备注→分类）：" + nl + few)
 
 
-def _chat_llm(query: str, ledger_id: int) -> Iterator[dict]:
+def _chat_llm(query: str, ledger_id: int, readonly: bool = False) -> Iterator[dict]:
     """对话式记账/查账（function calling），产出结构化事件（text/stats/booking/error）。
     模型自行判断：记账 → create_transactions 出草稿卡片；
     查账 → query_stats 后流式回答。统计范围不预设（scope=auto），时间词由模型按日期锚点解析。
+    readonly=当前用户对账本只有只读权限：不给模型记账工具（提示词同步改口，见 _chat_system），只查账。
     上下文取数（分类/账户/成员清单查库）与条目兜底同罩异常：查库在 try 外时磁盘
     I/O/长锁异常会沿生成器链穿出——SSE 中途裸断流（无 error 事件无 [DONE]）且无本地兜底。"""
     client = _client()
@@ -1166,10 +1185,12 @@ def _chat_llm(query: str, ledger_id: int) -> Iterator[dict]:
         return
     model = config.load()["llm"]["model"]
     try:
-        system = _chat_system(ledger_id)
+        system = _chat_system(ledger_id, readonly)
     except Exception as e:
         yield {"error": _zh_error(e)}
         return
+    tools = [t for t in CHAT_TOOLS
+             if not (readonly and t["function"]["name"] == "create_transactions")]
     messages = [
         {"role": "system", "content": system},
         {"role": "user", "content": query},
@@ -1178,7 +1199,7 @@ def _chat_llm(query: str, ledger_id: int) -> Iterator[dict]:
     try:
         for _round in range(3):
             resp = client.chat.completions.create(model=model, messages=messages,
-                                                  tools=CHAT_TOOLS, stream=False)
+                                                  tools=tools, stream=False)
             msg = resp.choices[0].message
             if msg.tool_calls:
                 messages.append({"role": "assistant", "content": "", "tool_calls": [
@@ -1217,12 +1238,125 @@ def _chat_llm(query: str, ledger_id: int) -> Iterator[dict]:
             yield {"booking": {"items": items, "text": query}}
 
 
+# 图片记账的提示词。一张图可能是一张小票，也可能是购物 App 的订单列表截图/支付记录截图，
+# 里面有多笔——逐笔提取，一单一笔。可用分类清单由 parse_receipt 接在后面。
+# name/note 各类图统一：name 写商家或店铺名，note 写买了什么（真机上模型对订单截图本来就这么写，
+# 且购物 App 的商品名很长，当名称会很难看；也与单张小票一直以来的格式一致）。
+# 输出是一个列表 orders，不该记的也在里面、只是带 skip_reason，不分成两个列表：真机上模型认出了
+# 被截掉的订单、原因也照规则写了，却把它放进了要记的那个列表。规则 1、3、4 与 paid_line 字段
+# 都来自真机反馈——模型会拿相邻订单的内容补被截掉的那个，也会把只截到上半截的订单当完整的，
+# 所以「卡片完不完整」不让模型判，见 parse_receipt 的同图对照。规则 2 的账单部分和规则 5 来自
+# 模拟验证：微信、支付宝账单截图里，模型会把花呗还款、转账记成支出，把商家退款记成收入。
+RECEIPT_PROMPT = (
+    "这张图片是付款凭证，可能是：单张小票或发票；购物 App 的订单列表截图（淘宝、天猫、京东、"
+    "拼多多等，一屏里有多笔订单）；支付记录或账单截图。请先数清图里有几张订单卡片（cards，图顶、"
+    "图底只露出一部分的也算一张），再把每一个订单（或每一张小票、支付记录里的每一行）按从上到下"
+    "的顺序逐个列进 orders，一个订单一个元素；订单列表截图里 cards 和 orders 的个数要一致，"
+    "不完整的订单也不能省。只返回 JSON，不要多余文字：\n"
+    '{"cards":图里订单卡片的张数,不是订单列表截图给 0,'
+    '"orders":[{"type":"expense 或 income","amount":金额数字(单位元,订单用实付款),'
+    '"date":"图上的日期时间,照原样写,如 2026-11-26 21:42 或 11.26;图上没有给空串",'
+    '"category_name":"最贴近的一级分类(必须从可用分类里选;没有合适的支出选「其他」、收入选「其他收入」)",'
+    '"name":"商家或店铺名,如 星巴克/优衣库;没有店铺的写商品名;识别不出给空串",'
+    '"note":"买了什么:商品名和规格数量,或小票上的品项摘要,如 拿铁咖啡/苹果2个;没有给空串",'
+    '"paid_line":"这个订单卡片最下面「实付款」那一行的原样文字,如 11.26 实付款 ¥99.00;'
+    '卡片上没有这一行、或这一行不在图里,给空串",'
+    '"skip_reason":"不该记的原因,按规则 3、4、5 写;该记的给空串"}]}\n'
+    "规则：\n"
+    "1. 订单列表截图里每个订单是一张卡片：最上面一行是店铺名和订单状态，中间是商品图、商品名和"
+    "价格，最下面是「实付款」和日期。每个订单的店铺、商品、金额、日期都必须取自它自己这张卡片，"
+    "不能拿相邻订单的内容来补。\n"
+    "2. 该记的订单每个算一笔：amount 用该订单的实付款；一个订单买了多件商品也只算一笔；"
+    "skip_reason 给空串。支付记录或账单截图里每一行算一笔：付出去的 type 写 expense，收到的写 "
+    "income；date 取这一行所属的日期标题加这一行上的时间，如 11.23 08:15。\n"
+    "3. 订单卡片的上边缘是店铺名那一行，下边缘是「实付款」那一行和操作按钮。卡片有一部分被截图"
+    "边缘切掉就不完整：不完整的订单照样列进 orders，skip_reason 写明缺了什么，这样它不会被记、"
+    "只会在回复里提示；不能因为它不完整就不列。图的最上方只有某个订单"
+    "的下半截（看得到实付款、物流和按钮，却看不到它的店铺名和商品名）的，name 写「被截掉的订单」，"
+    "skip_reason 写「只截到一半，看不到店铺和商品名」；图的最下方只有某个订单的上半截（看得到店铺名、"
+    "商品名和标价，却看不到「实付款」那一行和按钮）的，skip_reason 写「只截到一半，看不到实付款」，"
+    "paid_line 给空串。\n"
+    "4. 订单状态写着待付款、等待买家付款、待支付、已取消、已关闭、交易关闭、退款成功、已退款、"
+    "退款中的不要记，但也要列进 orders，skip_reason 写订单上显示的状态。「极速退款」「退款/售后」"
+    "「申请退款」是按钮，「7天价保」是服务标签，都不表示订单已退款，订单照常记（skip_reason 给空串）。\n"
+    "5. 转账、还款（如花呗还款、信用卡还款、借呗还款）、余额宝或零钱通的转入转出、商家退款（如"
+    "退款到余额），这些既不是消费也不是收入，不要记，但也要列进 orders，skip_reason 写「转账」「还款」"
+    "或「退款」。红包照常记：发出去的红包是支出，收到的红包是收入。\n"
+    "6. 搜索框、筛选标签、广告横幅、优惠券这些界面内容不是订单，不要列进 orders。\n"
+    "7. 单张小票或发票整张算一笔，orders 里只放一个元素，skip_reason 给空串。"
+)
+
+def _receipt_date(raw) -> str:
+    """图上的日期 → ISO（给空串 = 图上没有或认不出，由上层兜底成今天）。只写了月日的（订单
+    列表截图常见，如「11.26」「11月26日」）补年份：订单不会在未来，取不晚于今天的最近一次，
+    比今天晚的只能是去年的（留 2 天容设备时钟差）。"""
+    raw = str(raw or "").strip()
+    m = re.fullmatch(r"(\d{1,2})[.\-/月](\d{1,2})日?(.*)", raw)
+    if m:
+        today = datetime.date.today()
+        try:
+            d = datetime.date(today.year, int(m[1]), int(m[2]))
+            if (d - today).days > 2:
+                d = d.replace(year=today.year - 1)
+            raw = d.isoformat() + m[3]
+        except ValueError:
+            return ""
+    return dbm.iso_date_ok(raw) or ""
+
+def _receipt_item(raw: dict) -> dict:
+    """识别出的一笔 → 条目（与文字记账的 _booking_items 同口径：日期没有或认不出按今天）。
+    amount 此刻是分——词典兜底（红包切分、苹果大额按分判断）和查重都用分，parse_receipt 返回前
+    换回元。yuan_to_cents 是防 inf/nan 的单点（裸 Infinity/NaN 非法 JSON，前端 JSON.parse 直接炸）。"""
+    cents = yuan_to_cents(raw.get("amount") or 0) or 0
+    out = {"type": "income" if "income" in str(raw.get("type") or "") else "expense",
+           "amount": cents,
+           "date": _receipt_date(raw.get("date"))[:16] or datetime.date.today().isoformat(),
+           "category_name": str(raw.get("category_name") or ""),
+           "name": str(raw.get("name") or ""), "note": str(raw.get("note") or "")}
+    _kw_fallback_category(out, lexicon_first=True)   # 词典先于模型（与账单导入同序），模型给的分类兜底
+    return out
+
+def _skip_reason(r: dict) -> str:
+    """这一笔没记的原因，空串 = 该记。没填 skip_reason 时，name/note 里出现提示词让它写的
+    「被截掉」「只截到一半」也按被截掉处理——真机上模型认出了被截掉的订单、原因也照规则
+    写了，却把它留在了要记的那些里、没填原因字段。"""
+    text = f"{r.get('name') or ''} {r.get('note') or ''}"
+    return (str(r.get("skip_reason") or "").strip()
+            or ("只截到一半，看不到店铺和商品名" if "被截掉" in text or "只截到一半" in text else ""))
+
+def _has_paid_line(r: dict) -> bool:
+    """模型有没有抄到这个订单卡片的「实付款」那一行（淘宝、天猫的订单卡片最下面都有；
+    京东的订单列表没有这一行，整张图都对不上，下面的同图对照就不生效）。"""
+    return "实付款" in str(r.get("paid_line") or "")
+
+def _has_name(r: dict) -> bool:
+    """模型有没有给这个订单抄到名称（店铺名或商品名，完整的订单卡片总有一个）。"""
+    return bool(str(r.get("name") or "").strip())
+
+def _card_count(v) -> int:
+    """模型报的订单卡片张数（提示词要的是数字，写成「3张」也认），认不出算 0（不比）。"""
+    m = re.search(r"\d+", str(v or ""))
+    return int(m.group()) if m else 0
+
+def _skipped_note(rows) -> str:
+    """没记的订单 → 给用户看的一句说明，每笔带没记的原因（_skip_reason），如「未识别 1 笔：
+    天猫超市 ¥21.56，原因：只截到一半，看不到实付款」；没有给空串。"""
+    parts = []
+    for r in rows:
+        cents = yuan_to_cents(r.get("amount") or 0) or 0
+        amt = f" ¥{cents / 100:.2f}" if cents else ""
+        parts.append(f"{r.get('name') or '一笔订单'}{amt}，原因：{_skip_reason(r) or '未说明'}")
+    return f"未识别 {len(parts)} 笔：{'；'.join(parts)}" if parts else ""
+
 def parse_receipt(path: str, ledger_id: int | None = None) -> dict:
-    """小票照片 → 结构化预览（视觉模型 OCR）。
-    返回 {type, amount(元), date, category_name, name(商家/门店), note(品项摘要)} 或 {error}；
-    amount 识别失败给 0；name/note 缺失给空串。给 ledger_id 时附 category_id
-    （两段式匹配单点 _cat_ids）与 account_id（恒 None，小票无账户信息）——App 前端
-    直接用 id 建卡，不再自带一份名称匹配副本。"""
+    """图片 → 记账条目（视觉模型识别，提示词见 RECEIPT_PROMPT）。
+    返回 {"items": [条目...], "skipped": 说明} 或 {error}。条目字段：type、amount(元，
+    识别不出给 0)、date(图上没有或认不出给今天)、category_name、name、note。skipped 是一句
+    给用户看的说明（图里有但没记的订单：未付款/已取消/退款/截断看不全；以及模型报的卡片张数
+    比它列出的多时的一句提示），没有给空串。一条都
+    没识别到按 error 返回，说明附在里面。给 ledger_id 时可用分类用该账本一级分类清单
+    （_top_cat_names 单源，自建分类可被选中），每条附 category_id（_cat_ids 单点）与同日同额的
+    重复提示 dup_hint（订单列表截图容易拍重叠、消息通道会重发同一张图）——App 前端直接用 id 建卡。"""
     client = _client(vl=True)
     if not client:
         return {"error": "未配置 API Key（文本或视觉任一即可，设置页填写）"}
@@ -1232,34 +1366,51 @@ def parse_receipt(path: str, ledger_id: int | None = None) -> dict:
         return {"error": "当前平台未配置视觉模型，图片记账不可用（设置页填写视觉模型）"}
     try:
         b64 = base64.b64encode(Path(path).read_bytes()).decode()
+        # 可用分类：带 ledger 用该账本一级分类清单（与文字记账同一单源，自建分类才能被
+        # 选中），空清单/不带 ledger 回落内置清单
+        cat_hint = _top_cat_names(ledger_id) or \
+            "餐饮美食/日用百货/数码电器/服饰装扮/交通出行/医疗健康/充值缴费/住房物业/教育培训/工资薪酬"
         resp = client.chat.completions.create(
             model=model, temperature=0,
             messages=[{"role": "user", "content": [
-                {"type": "text", "text":
-                 "这是消费/收款小票或发票（增值税电子发票/纸质发票）照片。提取信息，只返回 JSON，不要多余文字："
-                 '{"type":"expense 或 income","amount":金额数字(单位元,价税合计),'
-                 '"date":"YYYY-MM-DD HH:MM(票据上的日期和时间;有时刻就带上,没有只给日期;都没有给空)",'
-                 '"category_name":"最贴近的一级分类(餐饮美食/日用百货/数码电器/服饰装扮/交通出行/'
-                 '医疗健康/充值缴费/住房物业/教育培训/工资薪酬等)",'
-                 '"name":"商家/门店名/销售方名称(如 星巴克/沃尔玛/中国移动),识别不出给空串",'
-                 '"note":"品项摘要或发票内容(如 拿铁咖啡/苹果2个/住宿服务),不含商家名,识别不出给空串"} '
-                 '金额识别不出时给 0。'},
+                {"type": "text", "text": RECEIPT_PROMPT + "可用一级分类：" + cat_hint + "。"},
                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}]}])
         txt = (resp.choices[0].message.content or "{}").strip()
+        # 模型原始回答留痕：真机上识别不对时，只有回复是看不出生成在哪一步的（它把哪个订单
+        # 当成了什么、漏了什么），日志包里要能对回这张图
+        _log.info(f"图片记账·模型回答：{txt[:2000]}")
         data = _json_payload(txt)
-        cents = yuan_to_cents(data.get("amount") or 0)   # 单点防 inf/nan：裸 Infinity/NaN 非法 JSON，前端 JSON.parse 直接炸
-        amount = round((cents or 0) / 100, 2)
-        # 日期归一 ISO；认不出（「11月1日」缺年等）按「识别不出给空」口径给空，由上层兜底
-        d = dbm.iso_date_ok(str(data.get("date") or ""))
-        out = {"type": "income" if "income" in str(data.get("type") or "") else "expense",
-               "amount": amount, "date": d[:16] if d else "",
-               "category_name": str(data.get("category_name") or ""),
-               "name": str(data.get("name") or ""),
-               "note": str(data.get("note") or "")}
-        if ledger_id:
-            _cat_ids(ledger_id, [out])   # dict 与条目同构（type/category_name 同名字段），就地注记
-            out["account_id"] = None
-        return out
+        rows = [r for r in (data.get("orders") if isinstance(data.get("orders"), list)
+                            else [data] if data.get("amount") is not None else [])   # 旧的单对象形态（字段平铺）按一笔处理
+               if isinstance(r, dict)]
+        keep, drop = [], []
+        for r in rows:
+            (drop if _skip_reason(r) else keep).append(r)
+        # 卡片完整与否不让模型自己判——模型只负责照抄，缺没缺在这里拿同一张图里别的订单对照
+        # （真机上它先后把图底、图顶被截掉的订单都当成完整的记了）：别的订单有名称而它没有，
+        # 是图顶只截到下半截的那个（有实付款，没有店铺和商品名）；别的订单都抄到了「实付款」
+        # 那一行而它没有，是图底只截到上半截的，或者根本没付款。原因只写代码确实知道的事实：
+        # 没付款、退款中的订单卡片上同样没有这一行，不能一口咬定是被截。京东的订单列表没有
+        # 「实付款」这一行，整张图都抄不到，第二项对照自然不生效
+        for has, reason in ((_has_name, "看不到店铺和商品名"), (_has_paid_line, "没有「实付款」那一行")):
+            if any(map(has, keep)):
+                drop += [dict(r, skip_reason=reason) for r in keep if not has(r)]
+                keep = [r for r in keep if has(r)]
+        items = [_receipt_item(r) for r in keep]
+        skipped = _skipped_note(drop)
+        # 模型报的卡片张数比它列出的多：有订单被整个漏掉了（真机上漏过图底不完整的那张）。orders 里
+        # 无从知道漏的是哪一笔，只能照实提示还有几笔没识别
+        missing = _card_count(data.get("cards")) - len(rows)
+        if missing > 0:
+            skipped += ("；" if skipped else "") + f"图里可能还有 {missing} 笔订单没有识别，没有记"
+        if not items:
+            return {"error": "没有识别到可记账的小票或订单" + (f"（{skipped}）" if skipped else "")}
+        _cat_ids(ledger_id, items)   # dict 与条目同构（type/category_name 同名字段），就地注记
+        _dup_hints_safe(ledger_id, items)   # 查重按分比对，须在换回元之前；不带账本时这两个函数自己跳过
+        for it in items:
+            it["amount"] = round(it["amount"] / 100, 2)
+        _log.info(f"图片记账：识别 {len(items)} 笔" + (f"，{skipped}" if skipped else ""))
+        return {"items": items, "skipped": skipped}
     except Exception as e:
         # 带上 模型名@服务商域名:404 model_not_found 这类配置错位(视觉模型名与
         # base_url 服务商不匹配)用户可自行对照设置页排查
@@ -1329,22 +1480,23 @@ def edit_round(text: str, draft_items: list | None, tx_rows: list | None,
     return {"target": "none"}
 
 
-def chat(query: str, ledger_id: int) -> Iterator[dict]:
+def chat(query: str, ledger_id: int, readonly: bool = False) -> Iterator[dict]:
     """_chat_llm 的兜底包装（结构化事件流；HTTP 边界用 sse_stream 序列化，
     bot 通道直接消费事件不再解析 SSE 文本）：
     流中出现错误且无任何产出（无 Key/网络故障/解析失败）→ fix_local 正则拆分
     补发 booking 事件（标题第一行 = 失败原因）。「产出」按非错误事件一律计——此前逐类
     枚举 text/booking 漏了 stats：查账句统计已推送、结尾流式断网时被正则拆成假账
     （「这个月加油300的是哪天」→ ¥300 支出草稿，直接入库模式下真入账）。
+    readonly（只读成员）不走这个兜底：错误提示已随 error 事件发出，不能再补一张记不了的草稿。
     解析责任全在后端:LLM 可用走 LLM,不可用走正则,传输/前端层零感知。"""
     err, produced, err_msg = False, False, ""
-    for ev in _chat_llm(query, ledger_id):
+    for ev in _chat_llm(query, ledger_id, readonly):
         if "error" in ev:
             err, err_msg = True, ev["error"]
         else:
             produced = True
         yield ev
-    if err and not produced:
+    if err and not produced and not readonly:
         items = fix_local(query)
         _cat_ids(ledger_id, items)   # 兜底事件同带 category_id（fix_local 金额已是分，不走 _booking_items）
         _dup_hints_safe(ledger_id, items)   # 同日同额重复提示与 LLM 路径同口径

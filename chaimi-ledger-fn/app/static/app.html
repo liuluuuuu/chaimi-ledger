@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">   <!-- 声明支持双主题：深色系统下 webview 底色画布用深色，消灭 HTML 到达前的白帧（内容明暗由下方内联脚本定夺） -->
 <title>柴米记账</title>
 <link rel="stylesheet" href="static/base.css">
 <link rel="stylesheet" href="static/views.css">
@@ -12,6 +13,14 @@
    无条件先盖住，绑定成功放行（core.js），无有效用户跳 home（全程只见启动画面）。
    4s 兜底分野：有记忆的设备放行（大概率回访用户，接口挂不误伤），没有的改投 home 自愈。
    读法自带、不依赖 shared-lite.js——兜底本来就是给脚本没加载成的情况留的 */
+function gateLift(){   /* 揭启动画面（core.js 放行与 4s 兜底共用）：加 gate-fade 让底和图标
+   一起渐隐、页面透出，260ms 后移除两个类（过渡 250ms，留 10ms 余量）；「减少动态效果」
+   偏好下过渡在 CSS 里被关掉，直接揭 */
+  const root = document.documentElement;
+  if(!root.classList.contains("gate-hold")) return;   // 没盖着就不动（重复调用无害）
+  root.classList.add("gate-fade");
+  setTimeout(() => root.classList.remove("gate-hold", "gate-fade"), 260);
+}
 try{
   document.documentElement.classList.add("gate-hold");
   setTimeout(() => {
@@ -20,15 +29,29 @@ try{
     try{
       const ck = n => (document.cookie.match("(?:^|;\\s*)" + n + "=(\\d+)") || [])[1];
       const l = ck("chaimi_ledger");
-      has = !!(l && ck("chaimi_user_" + l));
+      // 用户 Cookie 名按飞牛账号分仓（_u{uid}），此处拿不到 uid：前缀匹配两种名都认
+      has = !!(l && document.cookie.match(
+        "(?:^|;\\s*)chaimi_user_" + l + "(?:_u\\d+)?=(\\d+)"));
     }catch(_){}   // 读不了 Cookie 按没有记忆处理
     if(has) gateLift();
     else location.replace("static/home.html");
   }, 4000);
 }catch(_){}</script>
+<script>/* 主题判定·唯一入口（home.html 内联有一份同逻辑拷贝——两个文档各自要在首帧前
+   出主题，外链脚本有网络往返会先浅一帧，故无法共用）：读偏好/系统深浅落到 <html> 的
+   data-theme。画布底色与配色方案由 base.css 跟着这个属性切换，这里不用管；
+   theme.js/stats.js 读的也是它。 */
+(function(){
+  var dark;
+  try{
+    var m = localStorage.getItem("chaimi_theme") || "auto";
+    dark = m === "dark" || (m !== "light" && (localStorage.getItem("chaimi_theme_dark")
+      || (matchMedia("(prefers-color-scheme: dark)").matches ? "1" : "0")) === "1");
+  }catch(_){ dark = matchMedia("(prefers-color-scheme: dark)").matches; }
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+})();</script>
 </head>
-<body data-theme="light">
-<script src="static/theme-boot.js"></script>   <!-- 主题先行（防闪白/闪黑），与 home.html 共用 -->
+<body>
 <!-- 重复图标的 symbol 定义（相机/柱状图/AI星/下载/加号多处复用，笔画属性由各处 <use> 的外层 svg 自带） -->
 <svg xmlns="http://www.w3.org/2000/svg" style="display:none">
   <symbol id="ic-cam" viewBox="0 0 24 24"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></symbol>
@@ -57,11 +80,12 @@ try{
       <select id="ledgerSel" onchange="loadAll()" style="width:100%"></select>
     </div>
     <button class="nav-item on" data-p="ai" title="AI 记一笔"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><use href="#ic-star"/></svg><span class="lbl">AI 记一笔</span></button>
-    <button class="nav-item" data-p="list" title="流水"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><use href="#ic-list"/></svg><span class="lbl">流水</span><span class="bdg" id="pendBdg"></span></button>
+    <button class="nav-item" data-p="list" title="流水"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><use href="#ic-list"/></svg><span class="lbl">流水</span><span class="bdg ro-hide" id="pendBdg"></span></button>
     <button class="nav-item" data-p="cal" title="日历"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><use href="#ic-cal"/></svg><span class="lbl">日历</span></button>
     <button class="nav-item" data-p="stats" title="统计"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><use href="#ic-chart"/></svg><span class="lbl">统计</span></button>
     <button class="nav-item" data-p="renqing" title="人情往来"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><use href="#ic-gift"/></svg><span class="lbl">人情往来</span></button>
     <div class="spacer"></div>
+    <button class="nav-item" data-p="acc" title="账户与预算"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12V7H5a2 2 0 0 1 0-4h14v4"/><path d="M3 5v14a2 2 0 0 0 2 2h16v-5"/><path d="M18 12a2 2 0 0 0 0 4h4v-4Z"/></svg><span class="lbl">账户</span></button>
     <button class="nav-item" data-p="io" title="导入和导出"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><use href="#ic-dl"/></svg><span class="lbl">导入和导出</span></button>
     <button class="nav-item" data-p="settings" title="设置"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><use href="#ic-gear"/></svg><span class="lbl">设置</span></button>
     <!-- 飞牛用户身份徽标：菜单底部（spacer 之下），loadMe 拉到身份后填充 -->
@@ -86,6 +110,9 @@ try{
                 <input id="sc_to" type="text" readonly placeholder="截止日" onclick="pickDate(this,'date')" onchange="onTimeChange()">
               </span>
             </div>
+            <!-- 按用户筛选：范围条右侧单独一个下拉，不放进范围条的横向滚动区（范围条放不下时自己滚，
+                 这个框始终完整可见）。流水/汇总条/统计/账户页和下钻明细都跟着筛 -->
+            <input id="appUser" type="text" readonly value="用户" onclick="userDD()" title="按用户筛选" style="display:none">
           </div>
         </div>
         <!-- 汇总三格：由 renderSumbar 填充 -->
@@ -103,14 +130,16 @@ try{
             <div class="ai-orb"><i class="d1"></i><i class="d2"></i><i class="d3"></i>
               <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="var(--m-purple)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><use href="#ic-star"/></svg>
             </div>
-            <h2>说句话，就记好了</h2>
-            <div class="sub">一句话可记多笔 · 自动分类 · 支持查账问句</div>
+            <h2 class="ro-hide">说句话，就记好了</h2>
+            <div class="sub ro-hide">一句话可记多笔 · 自动分类 · 支持查账问句</div>
+            <h2 class="ro-only">问一句，账就查到了</h2>
+            <div class="sub ro-only">这本账是别人共享给你的只读账本 · 可以查账问句，不能记账</div>
           </div>
           <div class="ai-today" id="ai_today"></div>
           <div class="ai-chips">
-            <button class="ai-chip" onclick="aiChip('早饭5块')"><span class="ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2v7a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2V2M7 2v20M21 15V2a5 5 0 0 0-5 5v8h5zM21 15v7"/></svg></span><span class="tx">早饭5块<small>单笔速记</small></span></button>
-            <button class="ai-chip" onclick="aiChip('午饭20打车15')"><span class="ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 10 5-10 5L2 7l10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg></span><span class="tx">午饭20打车15<small>一句话多笔</small></span></button>
-            <button class="ai-chip" onclick="aiChip('发工资8000')"><span class="ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12V7H5a2 2 0 0 1 0-4h14v4"/><path d="M3 5v14a2 2 0 0 0 2 2h16v-5"/><path d="M18 12a2 2 0 0 0 0 4h4v-4Z"/></svg></span><span class="tx">发工资8000<small>收入速记</small></span></button>
+            <button class="ai-chip ro-hide" onclick="aiChip('早饭5块')"><span class="ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2v7a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2V2M7 2v20M21 15V2a5 5 0 0 0-5 5v8h5zM21 15v7"/></svg></span><span class="tx">早饭5块<small>单笔速记</small></span></button>
+            <button class="ai-chip ro-hide" onclick="aiChip('午饭20打车15')"><span class="ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 10 5-10 5L2 7l10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg></span><span class="tx">午饭20打车15<small>一句话多笔</small></span></button>
+            <button class="ai-chip ro-hide" onclick="aiChip('发工资8000')"><span class="ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12V7H5a2 2 0 0 1 0-4h14v4"/><path d="M3 5v14a2 2 0 0 0 2 2h16v-5"/><path d="M18 12a2 2 0 0 0 0 4h4v-4Z"/></svg></span><span class="tx">发工资8000<small>收入速记</small></span></button>
             <span class="ai-chip-stack">
               <button class="ai-chip rot-a" onclick="aiChip('本月餐饮多少')"><span class="ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><use href="#ic-chart"/></svg></span><span class="tx">本月餐饮多少<small>查账问句</small></span></button>
               <button class="ai-chip rot-b" onclick="aiQuickAnalyze()"><span class="ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><use href="#ic-chart"/></svg></span><span class="tx">本月一键分析<small>月度智能报表</small></span></button>
@@ -120,17 +149,19 @@ try{
         <!-- 对话消息区：仅对话态显示，铺满输入框以上空间 -->
         <div class="msgs" id="ai_msgs">
           <div class="empty" id="chat_empty">
-            <h1>说句话，就记好了</h1>
-            <div class="sub">一句话可记多笔 · 拍小票也行</div>
+            <h1 class="ro-hide">说句话，就记好了</h1>
+            <div class="sub ro-hide">一句话可记多笔 · 发小票或购物订单截图也行</div>
+            <h1 class="ro-only">问一句，账就查到了</h1>
+            <div class="sub ro-only">可以问：本月餐饮多少、谁花得最多、预算还剩多少</div>
           </div>
         </div>
-        <div class="ai-entry">
+        <div class="ai-entry ro-hide">
           <button onclick="aiManual()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>手动记一笔</button>
           <button onclick="$('#rcp_file').click()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><use href="#ic-cam"/></svg>票据识别</button>
         </div>
         <div class="ai-row">
           <div class="ai-box">
-            <span class="ai-plus-wrap">
+            <span class="ai-plus-wrap ro-hide">
               <button class="icon-btn ai-plus" onclick="aiPlusToggle(event)" title="更多"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><use href="#ic-plus"/></svg></button>
               <div class="ai-plus-menu" onclick="aiPlusToggle(event, true)">
                 <button onclick="$('#rcp_file').click()"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><use href="#ic-cam"/></svg>票据识别</button>
@@ -154,14 +185,14 @@ try{
           <button class="fchip on" id="ftBase" data-ft="" onclick="setTypeFilter(this)">最近</button>
           <button class="fchip tx-type-only" data-ft="expense" onclick="setTypeFilter(this)" style="display:none">支出</button>
           <button class="fchip tx-type-only" data-ft="income" onclick="setTypeFilter(this)" style="display:none">收入</button>
-          <button class="fchip warn" id="ftConfirm" data-ft="confirm" onclick="setTypeFilter(this)">待确认</button>
+          <button class="fchip warn ro-hide" id="ftConfirm" data-ft="confirm" onclick="setTypeFilter(this)">待确认</button>
           <!-- 工具条内联搜索：点搜索按钮后按钮让位、搜索框自按钮位向左展开
                （tpl-search-box 模板实例；电脑版贴住操作按钮、手机版铺满整行遮挡
                筛选按钮；Esc/点工具条外收起，见 views.css） -->
           <div class="tx-search" id="txSearchBox" data-name="tx-search"
                data-placeholder="搜索：名称 / 备注 / 金额 / 商户 / 分类 / 流水归属 / 订单号"></div>
           <button class="icon-btn" id="txSearchBtn" onclick="txSearchToggle()" title="搜索"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></button>
-          <button class="btn btn-ghost" id="txEditBtn" style="flex:0 0 auto;padding:6px 14px;font-size:13px" onclick="txSelEnter()">编辑</button>
+          <button class="btn btn-ghost ro-hide" id="txEditBtn" style="flex:0 0 auto;padding:6px 14px;font-size:13px" onclick="txSelEnter()">编辑</button>
         </div>
         <!-- 选择态工具条：左=全选+已选数，右=修改/删除/完成 -->
         <div class="tx-selbar" id="txSelBar" style="display:none"></div>
@@ -185,7 +216,7 @@ try{
       <button class="icon-btn" onclick="closeReceipt()" title="关闭">✕</button></div>
     <div style="padding:14px 16px 16px">
       <img id="rcpImg" style="max-width:100%;border-radius:8px" alt="小票">
-      <div style="display:flex;justify-content:center;gap:8px;margin-top:12px">
+      <div class="ro-hide" style="display:flex;justify-content:center;gap:8px;margin-top:12px">
         <button class="btn btn-ghost" onclick="openCrop()" style="font-size:13px">✂️ 手动裁剪</button>
       </div>
     </div>
@@ -219,7 +250,7 @@ try{
           <b id="dayTitle">当日流水</b>
           <span style="display:flex;align-items:center;gap:10px;min-width:0">
             <b class="num" id="daySummary" style="font-size:13px"></b>
-            <button class="btn btn-ghost" id="dayEditBtn" style="display:none;flex:0 0 auto;padding:4px 12px;font-size:12px" onclick="txSelEnter('#dayList')">编辑</button>
+            <button class="btn btn-ghost ro-hide" id="dayEditBtn" style="display:none;flex:0 0 auto;padding:4px 12px;font-size:12px" onclick="txSelEnter('#dayList')">编辑</button>
             <button class="icon-btn" onclick="closeDay()" title="关闭">✕</button>
           </span>
         </div>
@@ -228,7 +259,7 @@ try{
         <div class="tx-selbar" id="daySelBar" style="display:none"></div>
         <div class="modal-body" style="padding:18px 20px 20px">
           <div id="dayList"></div>
-          <div id="dayActions" style="display:none;margin-top:14px"></div>
+          <div id="dayActions" class="ro-hide" style="display:none;margin-top:14px"></div>
         </div>
       </div>
     </div>
@@ -349,8 +380,10 @@ try{
 
     <!-- ===== 导入和导出（单页 3 区块） ===== -->
     <section class="page" id="tab-io">
-      <!-- 区块 1：导入账单 -->
-      <div class="card">
+      <!-- 区块 1：导入账单（只读账本换成一张说明卡：ro-hide / ro-only 见 views.css） -->
+      <div class="card ro-only"><b>导入账单</b>
+        <div class="sub" style="margin-top:2px">这本账是别人共享给你的只读账本，不能导入账单；要导入请找账本所有者把权限改成读写。</div></div>
+      <div class="card ro-hide">
         <b>导入账单</b>
         <div class="sub" style="margin-top:2px">支持微信（xlsx）/ 支付宝、京东（CSV）/ 本应用导出文件，按内容自动识别</div>
         <div class="sub" style="margin-top:4px;color:var(--warn)">京东账单建议往前多导 10 天，避免跨月退款漏匹配</div>
@@ -380,7 +413,7 @@ try{
 
       <!-- 区块 2：导入批次 -->
       <div class="card" style="margin-top:12px">
-        <b>导入批次</b><span class="sub" style="margin-left:8px">撤销会删除该批次全部流水</span>
+        <b>导入批次</b><span class="sub ro-hide" style="margin-left:8px">撤销会删除该批次全部流水</span>
         <table id="batchTable" style="margin-top:8px"><thead><tr><th>时间</th><th>文件</th><th>来源</th><th>笔数</th><th></th></tr></thead><tbody></tbody></table>
       </div>
 
@@ -414,12 +447,62 @@ try{
       </div>
     </section>
 
+    <!-- ===== 账户与预算（独立页：范围条在顶栏，账户消费金额随范围变化） ===== -->
+    <section class="page" id="tab-acc">
+      <div class="acc-head">
+        <h1>账户与预算</h1>
+        <div class="sub">管理资金账户和每月预算；各账户的消费金额跟随顶栏范围（月 / 年 / 自定义）变化</div>
+      </div>
+      <div class="card acc-bdg">
+        <h2 class="st-h2">每月预算</h2>
+        <div class="acc-bdg-hero">
+          <div>
+            <div class="sub" id="acc_bdg_lbl" style="margin-bottom:2px"></div>
+            <div class="acc-bdg-big num" id="acc_bdg_spend"></div>
+          </div>
+          <div class="acc-bdg-rest">
+            <div class="sub" id="acc_bdg_rest_lbl" style="margin-bottom:2px">剩余可用</div>
+            <div class="acc-bdg-big num" id="acc_bdg_rest"></div>
+          </div>
+        </div>
+        <div class="acc-bar" id="acc_bdg_barwrap"><i id="acc_bdg_bar"></i></div>
+        <div class="acc-bdg-foot" id="acc_bdg_foot"></div>
+        <div class="acc-bdg-edit ro-hide">
+          <label for="bdg_amt">每月预算（元）</label>
+          <input id="bdg_amt" type="number" step="0.01" inputmode="decimal" placeholder="0">
+          <button class="btn btn-ghost" onclick="saveBudget()">保存</button>
+          <span class="sub bdg-stat" id="bdg_stat"></span>
+        </div>
+        <div class="sub" style="margin-top:10px">预算进度为全账本净支出，与统计页「支出」完全同口径（含未选账户的支出、退款按原消费日归因）。</div>
+      </div>
+      <div class="acc-sec-head">
+        <h2 class="st-h2">账户</h2>
+          <button class="btn btn-ghost ro-hide" id="accEditBtn" style="padding:4px 12px;font-size:12px;flex:0 0 auto" onclick="accEdit.toggle()">编辑</button>
+      </div>
+      <div class="acc-grid">
+        <!-- display:contents（views.css）：合计卡与账户卡（accLoad 渲染进 #accCards）
+             和静态添加卡同为网格直接子元素 -->
+        <div id="accCards"></div>
+        <div class="acc-cell acc-add ro-hide" id="accAddCard">
+          <button type="button" class="acc-add-idle" onclick="accAddOpen()"><span class="plus">＋</span>添加账户</button>
+          <div class="acc-add-form">
+            <input id="ac_name" placeholder="账户名（农业银行储蓄卡）" onkeydown="if(event.key==='Enter')addAccount()">
+            <div class="ops">
+              <button class="btn btn-pri" onclick="addAccount()">添加</button>
+              <button class="btn btn-ghost" onclick="accAddClose()">取消</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="sub" style="margin-top:10px">消费金额 = 该账户范围内净支出（支出 − 退款回账）；删除账户后其流水变为「未指定账户」。</div>
+    </section>
+
     <!-- ===== 设置页（与其他菜单一致） ===== -->
     <section class="page" id="tab-settings">
       <div class="st-head">
         <div class="st-tabs" id="stTabs">
           <button data-s="ai" class="on">AI 配置</button>
-          <button data-s="book">用户与预算</button>
+          <button data-s="book">用户与账本</button>
           <button data-s="catmap">分类管理</button>
           <button data-s="backup">备份与日志</button>
           <button data-s="bot">微信机器人</button>
@@ -451,11 +534,11 @@ try{
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
           <h2 class="st-h2 row">用户设置</h2>
-          <button class="btn btn-ghost" id="userEditBtn" style="padding:4px 12px;font-size:12px;flex:0 0 auto" onclick="userEdit.toggle()">编辑</button>
+          <button class="btn btn-ghost ro-hide" id="userEditBtn" style="padding:4px 12px;font-size:12px;flex:0 0 auto" onclick="userEdit.toggle()">编辑</button>
         </div>
         <div class="sub" style="margin-bottom:8px">用户是记账人：手动/AI 记账默认归属顶栏当前用户；平台导入的原始归属（昵称等）自动出现在下方名单，归入用户后即按用户显示与统计。至少保留一个用户，改名后相关流水同步更新。</div>
         <table id="attrGroupTable"><thead><tr><th>用户</th><th>包含归属</th><th></th></tr></thead><tbody></tbody></table>
-        <div class="row ug-add" style="margin:10px 0 0;align-items:center">
+        <div class="row ug-add ro-hide" style="margin:10px 0 0;align-items:center">
           <div class="st-avpick" id="atg_av">
             <button type="button" data-av="m" title="男牛牛" onclick="stPickAv(this)"><img src="images/avatar-cow-m.png" alt="男牛牛"></button>
             <button type="button" class="on" data-av="f" title="女牛牛" onclick="stPickAv(this)"><img src="images/avatar-cow-f.png" alt="女牛牛"></button>
@@ -473,27 +556,7 @@ try{
           <select id="lg_cur"></select>
           <button class="btn btn-ghost" onclick="addLedger()">添加</button>
         </div>
-        <div class="sub" style="margin-top:8px">每个飞牛用户看到自己的账本；「共享」把账本共享给其他飞牛用户，同账本多人记账互见，对方记账默认归属对方。</div>
-      </div>
-      <div class="card" style="margin-top:14px">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap">
-          <h2 class="st-h2 row">账号和预算设置</h2>
-          <span id="accScopeSlot" style="flex:0 0 auto"></span>
-        </div>
-        <div class="row bdg-row" style="align-items:center">
-          <label class="bdg-lbl">每月预算（元）</label>
-          <input id="bdg_amt" type="number" step="0.01" inputmode="decimal" placeholder="0">
-          <button class="btn btn-ghost" onclick="saveBudget()">保存</button>
-          <span class="sub" id="bdg_stat"></span>
-        </div>
-        <table id="accTable"><thead><tr><th>名称</th><th>消费金额</th>
-          <th style="text-align:right"><button class="btn btn-ghost" id="accEditBtn" style="padding:2px 10px;font-size:12px" onclick="accEdit.toggle()">编辑</button></th></tr></thead><tbody></tbody></table>
-        <div class="row" style="margin-top:10px">
-          <input id="ac_name" placeholder="新账户（农业银行储蓄卡）">
-          <button class="btn btn-ghost" style="flex:0 0 auto" onclick="addAccount()">添加</button>
-        </div>
-        <div id="accTotal" class="num" style="text-align:right;margin-top:10px;font-weight:600"></div>
-        <div class="sub" style="margin-top:6px">消费金额 = 该账户范围内净支出（支出 − 退款回账）；预算进度为全账本净支出，与统计页「支出」完全同口径（含未选账户的支出、退款按原消费日归因）。</div>
+        <div class="sub" style="margin-top:8px">每个飞牛用户看到自己的账本；「共享」把账本共享给其他飞牛用户，同账本多人记账互见，对方记账默认归属对方。共享时可以选「读写」或「只读」，共享之后也能在共享弹窗的成员列表里改。</div>
       </div>
     </section>
 
@@ -501,7 +564,7 @@ try{
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
           <h2 class="st-h2 row">分类管理</h2>
-          <button class="btn btn-ghost" id="catEditBtn" style="padding:4px 12px;font-size:12px;flex:0 0 auto" onclick="toggleCatEdit()">编辑</button>
+          <button class="btn btn-ghost ro-hide" id="catEditBtn" style="padding:4px 12px;font-size:12px;flex:0 0 auto" onclick="toggleCatEdit()">编辑</button>
         </div>
         <div class="sub" style="margin:8px 0 6px">一级分类按 支出 / 收入 / 不计收支 分组；每个分类下挂它包含的账单来源名，导入时按来源名落到对应分类。点右上「编辑」进入编辑：点分类名改名（流水自动同步），点 × 移除来源，「＋来源」添加</div>
         <div id="catMgr" class="catmgr-root"></div>
@@ -606,10 +669,12 @@ try{
 <script src="static/ai.js" defer></script>
 <script src="static/import.js" defer></script>
 <script src="static/catmgr.js" defer></script>
+<script src="static/banks.js" defer></script>
+<script src="static/acc.js" defer></script>
 <script src="static/settings.js" defer></script>
 <script>/* 必须包一层箭头函数：内联脚本先于 defer 模块执行，直接传 loadAll 会在注册时求值报 ReferenceError */document.addEventListener("DOMContentLoaded", () => loadAll());</script>
 
-<!-- 账本共享（多用户）：成员列表 + 添加/移除，仅 owner（服务端 _owner_or_403 同口径）。
+<!-- 账本共享（多用户）：成员列表 + 添加/移除/改权限，仅 owner（服务端 _owner_or_403 同口径）。
      置于 cfmMask/prmMask 之前——modal-mask 统一 z-index:90 靠 DOM 顺序分层，
      确认/输入框须叠在共享弹窗之上（移除成员的确认框曾因此被共享弹窗挡住） -->
 <div class="modal-mask" id="shareMask" onclick="if(event.target===this)shareClose()" style="display:none">
@@ -617,12 +682,19 @@ try{
     <div class="modal-head"><b id="shareTitle">共享账本</b>
       <button class="icon-btn" onclick="shareClose()" title="关闭">✕</button></div>
     <div style="padding:14px 20px 18px">
-      <div class="sub" style="margin-bottom:10px;line-height:1.7">共享后对方登录飞牛打开应用即可看到这本账，同账本多人记账互见；对方不能删除账本、改币种或管理共享。列表里没有的人，请对方先登录飞牛打开一次柴米记账。</div>
+      <div class="sub" style="margin-bottom:10px;line-height:1.7">共享后对方登录飞牛打开应用即可看到这本账。权限选「读写」时对方也能记账、导入和改设置，同账本多人记账互见；选「只读」时对方只能查看和查账。共享后在下面的列表里随时能改。删除账本、改币种和管理共享始终只有所有者能做。列表里没有的人，请对方先登录飞牛打开一次柴米记账。</div>
       <div class="row" style="display:flex;gap:8px;align-items:center"><!-- .row 仅 .st-sec 作用域内有 flex 定义（views.css），本弹窗外须自带 display:flex；select 的 min-width:0 同 home「分类来自」行：长用户名 option 压不扁会把「共享」按钮挤出弹窗 -->
         <select id="shareUserSel" style="flex:1;min-width:0"></select>
+        <select id="sharePermSel" style="flex:0 0 auto;width:auto" title="共享权限"></select>
         <button class="btn btn-pri" style="flex:0 0 auto" onclick="shareAdd()">共享</button>
       </div>
-      <table id="shareTable" style="margin-top:12px"><thead><tr><th>已共享给</th><th style="width:70px"></th></tr></thead><tbody></tbody></table>
+      <table id="shareTable" style="margin-top:12px"><thead><tr><th>已共享给</th><th>权限</th><th style="width:70px"></th></tr></thead><tbody></tbody></table>
+      <!-- 管理员清理「打开过应用的用户」：上面的下拉里出现已经不用的账号时在这里移除。默认收起，免得弹窗变长 -->
+      <details id="shareUsers" style="display:none">
+        <summary class="sub" style="cursor:pointer;margin-top:10px">打开过应用的用户（管理员可移除已经不用的账号）</summary>
+        <div class="sub" style="margin-top:6px">移除后，这个账号在各账本的共享会一并取消；对方再打开应用，会重新出现在上面的下拉里。</div>
+        <table id="shareUserTable" style="margin-top:6px"><thead><tr><th>用户</th><th>最近打开</th><th style="width:70px"></th></tr></thead><tbody></tbody></table>
+      </details>
     </div>
   </div>
 </div>

@@ -49,7 +49,7 @@ async function aiToday(){
     if(!rows.length){   // 今天还没记账：空态提示（不整卡跳转，引导用输入）
       box.innerHTML = `<div class="ai-th" style="border-bottom:none;cursor:default">
           <span class="ai-badge">今天</span>
-          <span class="ai-tsum">今天还没记账，说一句试试</span></div>`;
+          <span class="ai-tsum">${isRo() ? "今天还没有流水" : "今天还没记账，说一句试试"}</span></div>`;
       return;
     }
     // 与服务端统计单源：to 排他上界=明天（nextDayStr），from/to 语义同 stats.js 自定义区间。
@@ -92,10 +92,10 @@ async function aiReceipt(){
     const r = await uploadReceipt(f);   // 大小预检+上传的公共链路（core.js，与记账弹窗共用）
     aiWaitStop(wtxt); waiting.remove();   // 计时器挂在 wtxt（aiWaitStart 的参数），传气泡 div 清不掉
     if(r.error){ addBubble("ai", `[${r.error}]`); return; }
-    const items = aiItems([{type:r.type, amount:toCents(r.amount),   // 元→分走 toCents 单点（receipt 返回元）
-      category_id:r.category_id, account_id:r.account_id ?? null,
-      date:r.date, name:r.name||""}], r.note || "");
-    aiBookingCard(items, {title:"小票识别结果，请确认", receipt:r.receipt_path});
+    // 一张图可识别出多笔（订单列表截图），逐笔成条目放进同一张确认卡；图只挂第一笔（txPostItems 同口径）。
+    // receipt 返回的金额是元，条目要分；图里没记的订单（未付款/已取消等）服务端已写成一句说明，接在标题后
+    const items = aiItems(r.items.map(x => ({...x, amount: toCents(x.amount)})), "");
+    aiBookingCard(items, {title:"小票识别结果，请确认" + (r.skipped ? `\n${r.skipped}` : ""), receipt:r.receipt_path});
   }catch(e){ aiWaitStop(wtxt); waiting.remove(); addBubble("ai", `[${e.message}]`); }
 }
 

@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">   <!-- 声明支持双主题：深色系统下 webview 底色画布用深色，消灭 HTML 到达前的白帧（内容明暗由下方内联脚本定夺） -->
 <base href="../">   <!-- 经 /static/home.html 访问时无服务端 base 注入：自备相对基（/home 路由注入的 base 在前，同样指向应用根） -->
 <title>选择用户 · 柴米记账</title>
 <link rel="stylesheet" href="static/base.css">
@@ -96,13 +97,31 @@ body{background:var(--bg)}
 <script>/* 首帧门控（规则在 base.css gate-hold，期间盖启动画面）：判定完成前不显示页面——
    自动进入者全程只见启动画面（「正在加载…」不闪现），停留者一次性干净出现。
    放行点=render()（boot 一切出口），4s 兜底亮出加载/失败态 */
+function gateLift(){   /* 揭启动画面（render/4s 兜底共用）：加 gate-fade 让底和图标一起
+   渐隐、页面透出，260ms 后移除两个类；「减少动态效果」偏好下过渡在 CSS 里被关掉 */
+  const root = document.documentElement;
+  if(!root.classList.contains("gate-hold")) return;   // 没盖着就不动（重复调用无害）
+  root.classList.add("gate-fade");
+  setTimeout(() => root.classList.remove("gate-hold", "gate-fade"), 260);
+}
 try{
   document.documentElement.classList.add("gate-hold");
-  setTimeout(() => gateLift(), 4000);   // 须包箭头：此时 theme-boot.js 尚未加载，裸传 gateLift 求值即 ReferenceError（被 catch 吞掉、兜底从未注册），app.html 同款已注明此坑
+  setTimeout(() => gateLift(), 4000);   // 兜底裸传 gateLift 安全：同一块内已先行定义
 }catch(_){}</script>
+<script>/* 主题判定·唯一入口（app.html 内联有一份同逻辑拷贝——两个文档各自要在首帧前
+   出主题，外链脚本有网络往返会先浅一帧，故无法共用）：读偏好/系统深浅落到 <html> 的
+   data-theme。画布底色与配色方案由 base.css 跟着这个属性切换，这里不用管。 */
+(function(){
+  var dark;
+  try{
+    var m = localStorage.getItem("chaimi_theme") || "auto";
+    dark = m === "dark" || (m !== "light" && (localStorage.getItem("chaimi_theme_dark")
+      || (matchMedia("(prefers-color-scheme: dark)").matches ? "1" : "0")) === "1");
+  }catch(_){ dark = matchMedia("(prefers-color-scheme: dark)").matches; }
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+})();</script>
 </head>
-<body data-theme="light">
-<script src="static/theme-boot.js"></script>   <!-- 主题先行（防闪白/闪黑），与 app.html 共用 -->
+<body>
   <div class="lg-wrap">
     <div class="lg-brand">
       <img class="lg-icon" src="images/icon-256.png" alt="柴米记账">
@@ -128,12 +147,11 @@ try{
 <script src="static/shared-lite.js"></script>   <!-- $/esc/qEsc/api/apiSend 最小工具集（与 core.js 同口径单源） -->
 <script src="static/catmgr.js"></script>
 <script>
-/* 独立登录页：/ 入口看设备记忆（Cookie，读写见 shared-lite.js）——记着有效用户的设备
-   直接拿到主界面，不经过本页；没记忆或记忆失效才 302 到这里选人/建用户（老版本升级后
-   第一次打开也停在这里，点一次用户即写入 Cookie，不搬旧记录）。本页保留自动进入
-   （?pick=1 显式选人时跳过）给直达场景（书签直开本页等）。选定/创建后写
-   chaimi_user_{账本id} 并进 /app。无 core.js 依赖，基础工具由 shared-lite.js 提供，
-   此处只留本页专属的 toast。 */
+/* 选人页。到达这里的情形：/ 入口发现一个记忆 Cookie 都没有（新设备、清过数据、无痕
+   窗口）而 302 过来；app 页找不到有效用户而弹回；app 顶栏「切换用户」带 ?pick=1 进来。
+   没带 ?pick=1 且本机存着有效用户时自动进入（直达本页的书签等场景）。选定/创建后写入
+   记忆（localStorage 为主、Cookie 为辅，读写见 shared-lite.js）并进 /app。无 core.js
+   依赖，基础工具由 shared-lite.js 提供，此处只留本页专属的 toast。 */
 let _toastT = null;
 function msg(t, ok=true){
   // 签名与 core.js msg(t, ok) 对齐：catmgr 共享模块按 (text, false) 报错，home 此前
@@ -144,14 +162,15 @@ function msg(t, ok=true){
   clearTimeout(_toastT); _toastT = setTimeout(()=>el.classList.remove("on"), 2600);
 }
 
-let LEDGER = 0, LNAME = "", USERS = [], SAVED = 0, LEDGERS = [];
+let LEDGER = 0, LNAME = "", USERS = [], SAVED = 0, LEDGERS = [], MEUID = null;
 
 async function boot(){
   try{
     const qp = new URLSearchParams(location.search);
-    let want = +qp.get("ledger") || 0;   // 目标账本：URL 指定优先
-    if(!want) want = +ckGet("chaimi_ledger") || 0;   // 其次上次使用（与 app loadAll 选账本同口径）
-    const ls = await api("api/ledgers");
+    const want = +qp.get("ledger") || memGet(LEDGER_CK);   // 目标账本：URL 指定优先，其次上次使用（与 app loadAll 选账本同口径）
+    const [ls, me] = await Promise.all([api("api/ledgers"),
+                                        api("api/whoami").catch(() => null)]);
+    MEUID = (me && me.uid) || null;   // 记忆分仓（userCk 的 _u{uid}）：与 server 侧 _mem_user_key 同口径
     if(!ls.length){ render(newLedgerHtml()); return; }   // 无账本（新飞牛用户/全新安装）：先建账本，不再跳回主应用（会成环）
     LEDGERS = ls;
     const cur = ls.find(l => l.id === want) || ls[0];
@@ -170,7 +189,7 @@ async function boot(){
    两态（选用户/建用户）共用，点击切换目标账本并重拉其用户（enter 写 chaimi_ledger/chaimi_user 都以 LEDGER 为准，闭环） */
 function ledBar(){
   return `<div class="lg-lbs">${LEDGERS.map(l =>
-    `<button class="lg-lb${l.id===LEDGER?" on":""}" onclick="switchLedger(${l.id})">${l.icon?esc(l.icon)+" ":""}${esc(l.name)}</button>`).join("")}</div>`;
+    `<button class="lg-lb${l.id===LEDGER?" on":""}" onclick="switchLedger(${l.id})">${l.icon?esc(l.icon)+" ":""}${esc(l.name)}${l.ro ? "（只读）" : ""}</button>`).join("")}</div>`;
 }
 async function switchLedger(id){
   if(id === LEDGER) return;
@@ -187,7 +206,7 @@ async function switchLedger(id){
   USERS = us;
   render(USERS.length ? selHtml() : setupHtml(false));
 }
-const savedUser = id => +ckGet("chaimi_user_" + id) || 0;   // 上次使用用户（没记过/禁 Cookie 为 0），boot/switchLedger 共用
+const savedUser = id => memGet(userCk(id, MEUID));   // 上次使用用户（localStorage 主 + Cookie 辅，没记过为 0），boot/switchLedger 共用；键名按飞牛账号分仓
 function render(html){
   $("#lgPanel").innerHTML = html;
   gateLift();   // 首帧判定出口：渐隐揭掉启动画面（boot 成功/失败都经此；自动进入不经过=画面盖到跳转）
@@ -207,7 +226,7 @@ async function createLedger(){
   try{
     const name = ($("#lg_ledger_name").value || "").trim() || "日常";
     const r = await apiSend("api/ledgers", "POST", {name, currency: "CNY"});
-    ckSet("chaimi_ledger", r.id);
+    memSet(LEDGER_CK, r.id);
     LEDGER = r.id; LNAME = name; LEDGERS = [{id: r.id, name, icon: ""}];
     render(setupHtml(false));   // 建完账本接着走「设置第一个用户」
   }catch(e){ msg(e.message); }
@@ -268,19 +287,24 @@ function selHtml(){   // 状态 B：选择用户（上次使用的排最前并�
           <span class="lg-umeta">${g.id===SAVED ? "上次使用 · " : ""}${g.members ? esc(g.members) : "暂无账单归属"}</span></span>
         <span class="lg-uarrow">›</span>
       </button>`).join("")}
-      <button class="lg-uitem lg-uadd" onclick="newUser()">＋ 新建用户</button>
+      ${LEDGERS.find(l => l.id === LEDGER)?.ro ? "" : '<button class="lg-uitem lg-uadd" onclick="newUser()">＋ 新建用户</button>'}   <!-- 只读账本不能建用户 -->
     </div>
     <div class="lg-foot" style="margin-top:18px">选择后记住在本设备，下次直接进入记账页</div>`;
 }
 const back = () => render(selHtml());
 const newUser = () => render(setupHtml(true));
 function enter(id){
-  // 主应用 loadAll 首载读它恢复——修复「新账本建用户，进入后却回到旧账本」
-  ckSet("chaimi_user_" + LEDGER, id);
-  ckSet("chaimi_ledger", LEDGER);
-  if(ckGet("chaimi_user_" + LEDGER) !== String(id)){   // 没写进去（浏览器禁了 Cookie）
-    msg("本浏览器禁用了 Cookie，无法记住用户，请更换浏览器或关闭隐私模式"); return;
+  // 主应用 loadAll 首载读它恢复——修复「新账本建用户，进入后却回到旧账本」；
+  // 记忆按飞牛账号分仓（userCk），家人共用浏览器互不顶替。
+  // 写入两路：localStorage（主，部分手机 webview 里唯一可靠，同步写完即可校验）+
+  // document.cookie（服务端可见的辅本）；信标只报日志（浏览器自动带 Cookie 头，
+  // 服务端 _ck_view 原样记录），不阻塞跳转
+  memSet(userCk(LEDGER, MEUID), id);
+  memSet(LEDGER_CK, LEDGER);
+  if(savedUser(LEDGER) !== id){   // 主存没写进去（浏览器禁了本机存储）
+    msg("本浏览器禁用了本机存储，无法记住用户，请更换浏览器或关闭隐私模式"); return;
   }
+  try{ navigator.sendBeacon(`api/user-memory?ledger=${LEDGER}&user=${id}&via=pick`); }catch(_){}
   location.replace("app");   // 进 /app：它不做入口判定，一定给主界面，并由服务端把刚写的记忆重发一遍续期
 }
 async function create(){

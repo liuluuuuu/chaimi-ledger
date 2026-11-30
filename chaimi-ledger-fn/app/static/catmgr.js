@@ -76,22 +76,24 @@ async function loadCatMgr(){
   /* app：写入 core.js 的全局 categories（记一笔下拉/编辑弹窗同源；跨脚本可写不可重声明）；
      home：无该全局，隐式全局（经典脚本）供本模块改名查找用 */
   categories = cats;
+  // 只读账本（app 页才有 isRo）：之前点过「编辑」再切过来（按钮已隐藏），也不出改名/删除/加来源
+  const edit = catEdit.on && !(typeof isRo === "function" && isRo());
   const byCat = {};
   for(const m of maps) (byCat[m.category_id] = byCat[m.category_id] || []).push(m);
   $("#catMgr").innerHTML = ["expense","income","transfer"].map(g=>{
     const tops = cats.filter(c=>!c.parent_id && c.type===g);
     if(!tops.length) return "";
     return `<div class="cm-group"><div class="cm-gtitle">${CAT_GROUP_CN[g]}
-        <button class="btn btn-ghost" style="padding:2px 10px;font-size:11px;margin-left:6px" onclick="catMgrNew('${g}')">＋新建分类</button></div>`
+        <button class="btn btn-ghost ro-hide" style="padding:2px 10px;font-size:11px;margin-left:6px" onclick="catMgrNew('${g}')">＋新建分类</button></div>`
       + tops.map(c=>{
         const chips = (byCat[c.id]||[]).map(m=>
-          `<span class="mchip" title="账单来源名">${esc(m.source)}${catEdit.on?`<b onclick="event.stopPropagation();catMgrAliasDel(${m.id})">×</b>`:""}</span>`).join("");
+          `<span class="mchip" title="账单来源名">${esc(m.source)}${edit?`<b onclick="event.stopPropagation();catMgrAliasDel(${m.id})">×</b>`:""}</span>`).join("");
         return `<div class="cm-cat">
-          <div class="cm-cname${catEdit.on?" edit":""}"${catEdit.on?` onclick="catMgrRename(${c.id})" title="点此改名"`:""}>${esc(c.name)}</div>
+          <div class="cm-cname${edit?" edit":""}"${edit?` onclick="catMgrRename(${c.id})" title="点此改名"`:""}>${esc(c.name)}</div>
           <div class="cm-chips">${chips}
-            ${catEdit.on?`<button class="btn btn-ghost" style="padding:2px 8px;font-size:11px" onclick="catMgrAliasAdd(${c.id})">＋来源</button>`:""}
+            ${edit?`<button class="btn btn-ghost" style="padding:2px 8px;font-size:11px" onclick="catMgrAliasAdd(${c.id})">＋来源</button>`:""}
           </div>
-            ${catEdit.on?`<button class="btn danger" style="padding:2px 10px;font-size:11px;flex:0 0 auto" onclick="catMgrDel(${c.id},'${qEsc(c.name)}')">删除</button>`:""}
+            ${edit?`<button class="btn danger" style="padding:2px 10px;font-size:11px;flex:0 0 auto" onclick="catMgrDel(${c.id},'${qEsc(c.name)}')">删除</button>`:""}
         </div>`;
       }).join("") + `</div>`;
   }).join("") || '<div class="sub">暂无分类</div>';
