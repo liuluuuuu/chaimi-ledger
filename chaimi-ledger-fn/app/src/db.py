@@ -99,6 +99,19 @@ CREATE TABLE IF NOT EXISTS category_mappings (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_map_ledger
   ON category_mappings(ledger_id, flow_type, source);
 
+-- 图片记账的名称修正（2026-12）：用户把图片识别出来的条目改了名称，记下「识别成 src 的
+-- 记成 name」，下次识别先照它改（ai.parse_receipt / ai.learn_name_fix）。src 是收款方全称
+-- （新名称是公司名里的一部分时）或识别出的名称；规则留在账本里，教出它的那笔删了也不撤。
+CREATE TABLE IF NOT EXISTS name_fixes (
+  id INTEGER PRIMARY KEY,
+  ledger_id INTEGER NOT NULL,
+  src TEXT NOT NULL,
+  name TEXT NOT NULL,
+  created TEXT DEFAULT (datetime('now')),
+  FOREIGN KEY (ledger_id) REFERENCES ledgers(id));
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_name_fix ON name_fixes(ledger_id, src);
+
 CREATE INDEX IF NOT EXISTS idx_tx_hash   ON transactions(ledger_id, source, row_hash);
 CREATE INDEX IF NOT EXISTS idx_tx_date   ON transactions(ledger_id, date);
 CREATE INDEX IF NOT EXISTS idx_tx_order  ON transactions(ledger_id, order_no);

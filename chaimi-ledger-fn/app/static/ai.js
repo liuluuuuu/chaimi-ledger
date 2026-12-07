@@ -19,7 +19,9 @@ function aiItems(list, noteText){   // AI 结果 → 弹窗条目：分类/账�
       name: it.name || "",
       note: it.note || (i===0 && noteText) || "",
       tags: {},
-      dup_hint: it.dup_hint || null
+      dup_hint: it.dup_hint || null,
+      ai_meta: it.ai_meta || null,   // 图片识别的条目带识别时的名称、收款方全称：提交时原样带回，服务端据此记名称修正
+      fix_from: it.fix_from || ""    // 名称被账本里的修正规则改过时，是识别出的名称
     };
   });
 }
@@ -29,9 +31,6 @@ function aiGrow(el){   // 输入框随文字换行自动增高：先归零再取
 }
 
 
-function aiChip(q){
-  $("#ai_in").value = q;
-}
 /* 今日卡片：今日收支汇总 + 最近 3 笔（行点击编辑、汇总去流水页）。条数用 r.total、
    净额走 /api/stats/range（前端只拉 50 笔，自行 sum 会截断）。刷新：loadAll/showPage/afterTxWrite */
 async function aiToday(){
@@ -279,19 +278,6 @@ function txRow(t, mode){
 function aiChatOn(){ $("#tab-ai").classList.add("chat-on"); }   // 进对话态：布局无过渡，输入框本就贴底
 function aiManual(){ txOpen("create"); }   // 手动记一笔：仍走统一弹窗（日历入口同款）
 
-function aiQuickAnalyze(){
-  aiChatOn();
-  addBubble("user", "本月一键分析");
-  const m = thisMonth();
-  const out = addBubble("ai",""); const txt = document.createElement("div"); out.appendChild(txt);
-  let buf = ""; aiWaitStart(txt);
-  sse(null, `/api/ai/analyze?ledger=${lid()}&month=${m}`,
-    (t,err)=>{ aiWaitStop(txt); buf += err ? `[${t}]` : t; txt.textContent = buf; scrollChat(); },
-    (err)=>{   // 空返回/中断兜底与 aiSend 同款（onDone(errText)），别停在省略号残迹上
-      aiWaitStop(txt);
-      if(!buf) txt.textContent = err ? `[${err}]` : "（没有返回内容）";
-    });
-}
 
 function aiPlusToggle(ev, inside){
   ev.stopPropagation();
@@ -477,7 +463,7 @@ function aiBookingCard(items, opts){   // 记账草稿气泡：复用 txItemHtml
       <button class="btn btn-pri bk-ok" onclick="aiBookingSubmit(this)">确认记入 ${n} 笔</button>
     </div>`;
   aiClearIntro();
-  $("#ai_msgs").appendChild(d); scrollChat(); return d;
+  $("#ai_msgs").appendChild(d); txNotesFit(d); scrollChat(); return d;   // 备注框要先进页面再按内容定高
 }
 function aiBookingCancel(btn){   // 取消记账：未入库的小票图顺手清掉(服务端按流水引用校验)
   const b = btn.closest(".bk-bubble"); if(b){ rcpDiscard(b.dataset.receipt); b.remove(); }

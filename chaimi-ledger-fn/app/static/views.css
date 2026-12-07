@@ -34,11 +34,11 @@ body[data-ro] .ro-only{display:block}
 .side-theme-btn{position:absolute;top:10px;right:10px;z-index:5;background:none;border:none;color:var(--muted);width:30px;height:30px;border-radius:50%;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:all .18s}
 .side-theme-btn:hover{background:var(--hover);color:var(--m-purple);transform:rotate(15deg)}
 
-.ai-desk{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;padding:2px 2px 0}
+.ai-desk{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;padding:12px 2px}
 #tab-ai.chat-on .ai-desk{display:none}
 #tab-ai:not(.chat-on) .msgs{display:none}
 
-.ai-today{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:1px 14px 0;box-shadow:var(--shadow);margin-bottom:12px}
+.ai-today{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:1px 14px 0;box-shadow:var(--shadow);margin-bottom:auto}   /* 和 .ai-mid 的 margin-top:auto 配平，标题块和今日卡在剩余空间里上下居中；矮屏放不下时 auto 归零，不裁顶 */
 .ai-th{display:flex;align-items:center;gap:8px;padding:11px 0 9px;border-bottom:1px dashed var(--border);cursor:pointer}
 .ai-th:hover .ai-thc{color:var(--fg)}
 .ai-badge{background:var(--m-purple-50);color:var(--m-purple-fg);font-size:11px;font-weight:650;border-radius:var(--radius-pill);padding:3px 10px;flex:0 0 auto}
@@ -54,7 +54,7 @@ body[data-ro] .ro-only{display:block}
 .ai-trn{font-size:13.5px;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ai-tra{font-size:14.5px;font-weight:700;flex:0 0 auto}
 
-.ai-mid{flex:0 0 auto;margin-top:auto;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;padding:6px 0 14px}
+.ai-mid{flex:0 0 auto;margin-top:auto;display:flex;flex-direction:column;align-items:center;padding:6px 0 14px}
 .ai-orb{width:84px;height:84px;border-radius:26px;background:var(--m-purple-50);display:grid;place-items:center;position:relative;margin-bottom:14px}
 .ai-orb>svg{position:relative;z-index:1}
 .ai-orb i{position:absolute;border-radius:50%}
@@ -63,25 +63,6 @@ body[data-ro] .ro-only{display:block}
 .ai-orb .d3{width:6px;height:6px;background:var(--m-pink);bottom:-2px;right:-2px}
 .ai-mid h2{font-size:20px;font-weight:700;letter-spacing:.5px}
 .ai-mid .sub{font-size:12.5px;color:var(--muted);margin-top:7px;text-align:center}
-
-.ai-chips{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;padding:2px 0 4px;margin-bottom:auto}
-.ai-chip{display:flex;align-items:center;gap:9px;background:transparent;border:1px solid var(--m-purple-bd);border-radius:12px;padding:7px 9px;box-shadow:none;transition:transform .16s,border-color .16s,background .16s,box-shadow .16s;text-align:left}
-.ai-chip:hover{transform:translateY(-1px);background:var(--card);border-color:var(--m-purple-bd);box-shadow:var(--shadow)}
-.ai-chip .ic{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;flex:0 0 auto;color:var(--muted)}
-.ai-chip:hover .ic{color:var(--m-purple)}
-.ai-chip .tx{display:flex;flex-direction:column;align-items:flex-start;flex:1;font-size:11.5px;font-weight:500;line-height:1.15;min-width:0;white-space:nowrap;overflow:hidden;color:var(--muted)}   /* 1.15：两行文字块≈27px 与 26px 图标等高，卡片高度不变且中文字形不叠行（原 .6 会上下溢出重叠） */
-.ai-chip:hover .tx{color:var(--fg)}
-.ai-chip .tx small{display:block;font-size:11px;font-weight:400;color:var(--muted);margin-top:2px}   /* line-height 继承自 .tx */
-@media(min-width:1020px){.ai-chips{grid-template-columns:repeat(4,minmax(0,1fr))}}   /* ≥1020 视口内容列够宽,单行 4 个等宽(hero 已=全局版心 1400) */
-
-.ai-chip-stack{display:grid}
-.ai-chip-stack .ai-chip{grid-area:1/1}
-.ai-chip-stack .rot-a{animation:aiRotA 8s ease infinite}
-.ai-chip-stack .rot-b{animation:aiRotB 8s ease infinite}
-@keyframes aiRotA{0%,42.5%{opacity:1;visibility:visible}50%,92.5%{opacity:0;visibility:hidden}100%{opacity:1;visibility:visible}}
-@keyframes aiRotB{0%,42.5%{opacity:0;visibility:hidden}50%,92.5%{opacity:1;visibility:visible}100%{opacity:0;visibility:hidden}}
-/* 只读账本：三个记账示例 Chip 带了 ro-hide 不显示，剩下的一组查账 Chip 居中占一列（不占满整行） */
-body[data-ro] .ai-chips{grid-template-columns:minmax(0,320px);justify-content:center}
 
 .ai-entry{display:flex;gap:9px;margin-bottom:9px}
 #tab-ai.chat-on .ai-entry{display:none}
@@ -112,11 +93,29 @@ body[data-ro] .ai-chips{grid-template-columns:minmax(0,320px);justify-content:ce
 .txf-head{display:flex;align-items:center;gap:10px;margin-bottom:10px}
 .txf-idx{font-size:12.5px;font-weight:600;color:var(--m-purple-fg)}
 .txf-item .txf-types{margin-bottom:10px}
-.txf-item .grid3{margin-top:0}
-.txf-item .grid3 + .grid3{margin-top:10px}
 .txf-item label{display:flex;align-items:center}
+/* 名称在第一行、备注在最后一行，都占满一整行；中间六格电脑三列两行、手机两列三行，跟着 .grid3 走 */
+.txf-item .txf-full{grid-column:1/-1}
+/* 备注是多行框，随内容增高（高度由 txNoteGrow 写入），不放手动的拉伸条 */
+.txf-item .txf-note{width:100%;resize:none;overflow:hidden}
 
 .txf-ro{font-size:12.5px;color:var(--muted)}
+/* 记账 / 编辑 / 确认弹窗底部一排按钮：删除 | 弹性空白 | 取消 保存 确认 ✓ */
+#e_btn_row{display:flex;gap:8px;margin-top:16px;align-items:center}
+/* 窄屏收紧，都不换行，只在原位把内距和间距收小。弹窗内容比九成屏高时会出现竖向滚动条、再占去 8px 宽，
+   下面的宽度都按有滚动条的情况留了余量：
+   ≤366：确认弹窗底部四个按钮连同间距原样要 292px，弹窗内容区（视口宽 − 74）放不下，
+         320 宽时「确认 ✓」伸出弹窗 26px → 按钮左右内距 16 → 9、间距 8 → 6，收紧后 228px；
+   ≤352：转账行三个类型按钮（转账 · 不计收支 / 支出 / 收入）连同间距原样要 248px，
+         卡片内宽（视口宽 − 104）放不下，第三个会折到第二行 → 按钮左右内距 14 → 6、间距 8 → 6，收紧后 190px */
+@media(max-width:366px){
+  #e_btn_row{gap:6px}
+  #e_btn_row .btn{padding-left:9px;padding-right:9px}
+}
+@media(max-width:352px){
+  .txf-item .txf-types{gap:6px}
+  .txf-item .txf-types .fchip{padding-left:6px;padding-right:6px}
+}
 /* ===== 流水 ===== */
 /* 筛选/搜索区 = 顶栏（范围条+汇总+横线，原布局不动）正下方的固定行，结构化钉顶
    （#tab-list 占满剩余高、列表在 #txList 内部滚动）——不依赖 sticky。
@@ -368,8 +367,6 @@ body[data-ro] .ai-chips{grid-template-columns:minmax(0,320px);justify-content:ce
 
 .bk-bubble .txf-item input,.bk-bubble .txf-item select{width:100%;min-width:0;max-width:100%}
 .bk-bubble .txf-item .grid3>div{min-width:0;margin-top:8px}
-.bk-bubble .txf-item .grid3{margin-top:0}
-.bk-bubble .txf-item .grid3+.grid3{margin-top:10px}
 .bk-foot{display:flex;align-items:center;gap:8px;margin-top:10px;flex-wrap:wrap}
 .bk-ok{margin-left:auto}
 
@@ -437,6 +434,16 @@ th{color:var(--muted);font-weight:500;font-size:12px}
 }
 .lg-addrow>*{margin:0 6px}
 .lg-addrow>input,.lg-addrow>select{width:auto;min-width:0}   /* 特异性须压过 .st-sec input/select 的 width:100%（否则在 grid 列内溢出 12px） */
+
+/* 名称修正表（设置 → 分类管理）：关键字是公司名/店名，长的要在字符中间断开。
+   table-layout:fixed——自动布局下 break-all 不参与表格的最小列宽，长关键字的格子缩不下去，
+   整表把删除列顶出卡片（真内核里量到过：390 宽的卡片里表格 518px） */
+#nfTable{table-layout:fixed}
+#nfTable th:nth-child(1), #nfTable td:nth-child(1),
+#nfTable th:nth-child(2), #nfTable td:nth-child(2){word-break:break-all}
+#nfTable th:nth-child(2){width:88px}
+#nfTable th:nth-child(3){width:64px}
+@media(max-width:640px){ #nfTable th:nth-child(2){width:64px} #nfTable th:nth-child(3){width:52px} #nfTable .btn{padding:4px 8px;font-size:12px} }
 
 /* ===== 账户与预算页（一级页面，范围条在顶栏） ===== */
 .acc-head{margin-bottom:14px}

@@ -1242,6 +1242,10 @@ def _chat_llm(query: str, ledger_id: int, readonly: bool = False) -> Iterator[di
 # 里面有多笔——逐笔提取，一单一笔。可用分类清单由 parse_receipt 接在后面。
 # name/note 各类图统一：name 写商家或店铺名，note 写买了什么（真机上模型对订单截图本来就这么写，
 # 且购物 App 的商品名很长，当名称会很难看；也与单张小票一直以来的格式一致）。
+# 账单详情页、支付成功页的填法写在规则 8 里，name、note 的字段说明里也各提一句（12-06 真机反馈：
+# 支付宝账单详情页的「商品说明」是个店名，模型把它当成了 name）——同一种情况两处说法不一致时，
+# 模型会只听字段说明的。这两类页面还让模型照抄「收款方全称」（payee），随条目存进 ai_meta：
+# 用户改过名称的条目按它记规则，见 learn_name_fix。
 # 输出是一个列表 orders，不该记的也在里面、只是带 skip_reason，不分成两个列表：真机上模型认出了
 # 被截掉的订单、原因也照规则写了，却把它放进了要记的那个列表。规则 1、3、4 与 paid_line 字段
 # 都来自真机反馈——模型会拿相邻订单的内容补被截掉的那个，也会把只截到上半截的订单当完整的，
@@ -1249,16 +1253,18 @@ def _chat_llm(query: str, ledger_id: int, readonly: bool = False) -> Iterator[di
 # 模拟验证：微信、支付宝账单截图里，模型会把花呗还款、转账记成支出，把商家退款记成收入。
 RECEIPT_PROMPT = (
     "这张图片是付款凭证，可能是：单张小票或发票；购物 App 的订单列表截图（淘宝、天猫、京东、"
-    "拼多多等，一屏里有多笔订单）；支付记录或账单截图。请先数清图里有几张订单卡片（cards，图顶、"
+    "拼多多等，一屏里有多笔订单）；支付记录或账单截图；支付宝、微信的支付成功页或账单详情页"
+    "（一页只有一笔）。请先数清图里有几张订单卡片（cards，图顶、"
     "图底只露出一部分的也算一张），再把每一个订单（或每一张小票、支付记录里的每一行）按从上到下"
     "的顺序逐个列进 orders，一个订单一个元素；订单列表截图里 cards 和 orders 的个数要一致，"
     "不完整的订单也不能省。只返回 JSON，不要多余文字：\n"
     '{"cards":图里订单卡片的张数,不是订单列表截图给 0,'
-    '"orders":[{"type":"expense 或 income","amount":金额数字(单位元,订单用实付款),'
+    '"orders":[{"type":"expense 或 income","amount":金额数字(单位元,正数,页面上的负号不要带,订单用实付款),'
     '"date":"图上的日期时间,照原样写,如 2026-11-26 21:42 或 11.26;图上没有给空串",'
     '"category_name":"最贴近的一级分类(必须从可用分类里选;没有合适的支出选「其他」、收入选「其他收入」)",'
-    '"name":"商家或店铺名,如 星巴克/优衣库;没有店铺的写商品名;识别不出给空串",'
-    '"note":"买了什么:商品名和规格数量,或小票上的品项摘要,如 拿铁咖啡/苹果2个;没有给空串",'
+    '"name":"商家或店铺名,如 星巴克/优衣库;账单详情页、支付成功页写最上面的商家名;没有店铺的写商品名;识别不出给空串",'
+    '"note":"买了什么:商品名和规格数量,或小票上的品项摘要,如 拿铁咖啡/苹果2个;账单详情页、支付成功页写「商品说明」那一行;没有给空串",'
+    '"payee":"账单详情页、支付成功页「收款方全称」(微信写作「商户全称」)那一行的原样文字,如 杭州肯德基有限公司;图上没有给空串",'
     '"paid_line":"这个订单卡片最下面「实付款」那一行的原样文字,如 11.26 实付款 ¥99.00;'
     '卡片上没有这一行、或这一行不在图里,给空串",'
     '"skip_reason":"不该记的原因,按规则 3、4、5 写;该记的给空串"}]}\n'
@@ -1283,7 +1289,12 @@ RECEIPT_PROMPT = (
     "退款到余额），这些既不是消费也不是收入，不要记，但也要列进 orders，skip_reason 写「转账」「还款」"
     "或「退款」。红包照常记：发出去的红包是支出，收到的红包是收入。\n"
     "6. 搜索框、筛选标签、广告横幅、优惠券这些界面内容不是订单，不要列进 orders。\n"
-    "7. 单张小票或发票整张算一笔，orders 里只放一个元素，skip_reason 给空串。"
+    "7. 单张小票或发票整张算一笔，orders 里只放一个元素，skip_reason 给空串。\n"
+    "8. 支付宝、微信的账单详情页和支付成功页一页只有一笔：最上面是商家名、金额和交易状态，下面"
+    "一条条列着支付时间、付款方式、商品说明。整页算一笔，name 写最上面的商家名，note 写「商品说明」"
+    "（有的写作「商品」）那一行的文字，没有这一行给空串。「商品说明」常常是门店名，它是备注，不要"
+    "当商家名写进 name；「收款方全称」（微信写作「商户全称」）也不写进 name，只照抄进 payee。例如"
+    "最上面是「瑞幸咖啡」、「商品说明」是「西湖区文三路店」，name 写「瑞幸咖啡」，note 写「西湖区文三路店」。"
 )
 
 def _receipt_date(raw) -> str:
@@ -1306,15 +1317,65 @@ def _receipt_date(raw) -> str:
 def _receipt_item(raw: dict) -> dict:
     """识别出的一笔 → 条目（与文字记账的 _booking_items 同口径：日期没有或认不出按今天）。
     amount 此刻是分——词典兜底（红包切分、苹果大额按分判断）和查重都用分，parse_receipt 返回前
-    换回元。yuan_to_cents 是防 inf/nan 的单点（裸 Infinity/NaN 非法 JSON，前端 JSON.parse 直接炸）。"""
-    cents = yuan_to_cents(raw.get("amount") or 0) or 0
+    换回元。yuan_to_cents 是防 inf/nan 的单点（裸 Infinity/NaN 非法 JSON，前端 JSON.parse 直接炸）。
+    ai_meta 记识别时的名称（rec）和收款方全称（payee，有才带）：随条目存进流水，用户改了名称
+    时 learn_name_fix 靠它们记规则。"""
+    cents = abs(yuan_to_cents(raw.get("amount") or 0) or 0)   # 页面把支出显示成 -24.58，模型会照抄负号：去掉，方向由 type 决定
     out = {"type": "income" if "income" in str(raw.get("type") or "") else "expense",
            "amount": cents,
            "date": _receipt_date(raw.get("date"))[:16] or datetime.date.today().isoformat(),
            "category_name": str(raw.get("category_name") or ""),
            "name": str(raw.get("name") or ""), "note": str(raw.get("note") or "")}
+    payee = str(raw.get("payee") or "").strip()
+    out["ai_meta"] = {"rec": out["name"], **({"payee": payee} if payee else {})}
     _kw_fallback_category(out, lexicon_first=True)   # 词典先于模型（与账单导入同序），模型给的分类兜底
     return out
+
+
+def apply_name_fixes(ledger_id: int | None, items: list) -> None:
+    """账本里记过的名称修正，图片识别与账单导入共用：条目名是用户以前改过的，先照规则改。
+    规则按收款方全称（payee）先查、识别/解析出的名称（rec）再查；ai_meta 里没有 rec 的
+    （导入的预览行）把当前名称记成 rec、merchant 记成 payee，之后改名才有得学（learn_name_fix）。
+    命中把 name 换掉，fix_from 记改名前的名称，界面据此提示一句；分类各自已经定过，不跟着变。
+    名称已经等于规则目标时不动：导入的预览→确认靠页面回传，重复应用也无效果。"""
+    if not (ledger_id and items):
+        return
+    rules = dict(dbm.connect().execute(
+        "SELECT src, name FROM name_fixes WHERE ledger_id=?", (ledger_id,)).fetchall())
+    for it in items:
+        meta = it.get("ai_meta") or {}
+        if "rec" not in meta:
+            meta = {"rec": str(it.get("name") or "")}
+            if it.get("merchant"):
+                meta["payee"] = str(it["merchant"])
+            it["ai_meta"] = meta
+        fix = rules.get(meta.get("payee")) or rules.get(meta.get("rec"))
+        if fix and fix != it.get("name"):
+            it["fix_from"], it["name"] = it["name"], fix
+
+
+def learn_name_fix(c, ledger_id: int, meta, name: str) -> None:
+    """图片识别的条目（ai_meta 带 rec）保存时，名称和识别出来的不一样就是用户改的：记下「下次
+    识别成这样，照着改」。关键字优先用收款方全称：它是登记的公司名，比模型每次读出来的商家名稳，
+    同一家公司的别的门店也套得上——但只在新名称是公司名里的一部分时才这样记（「赵一鸣」在
+    「宜春市赵一鸣商贸有限公司」里）；不然只按识别出的名称记，免得把「美团外卖」改成「外卖」
+    以后，同一个收款方（美团的平台公司）下的「美团打车」也被改成「外卖」。
+    同一笔的新名称顶掉它原来的规则（按收款方全称记的、按名称记的都算）。名称改回识别出的那个时，
+    把它改成别的名称的规则撤掉；改成的正好就是这个名称的规则留着——模型这次自己认对了，
+    不代表以后每次都对，所以没改过名称的条目不会新记出规则来。
+    不是图片识别的条目（没有 rec）不动。"""
+    meta = meta if isinstance(meta, dict) else {}
+    if "rec" not in meta or not name:
+        return
+    rec, payee = str(meta["rec"] or ""), str(meta.get("payee") or "")
+    if name == rec:
+        c.execute("DELETE FROM name_fixes WHERE ledger_id=? AND src IN (?,?) AND name<>?",
+                  (ledger_id, payee, rec, name))
+        return
+    c.execute("DELETE FROM name_fixes WHERE ledger_id=? AND src IN (?,?)", (ledger_id, payee, rec))
+    src = payee if payee and name in payee else rec
+    if src:
+        c.execute("INSERT INTO name_fixes(ledger_id, src, name) VALUES(?,?,?)", (ledger_id, src, name))
 
 def _skip_reason(r: dict) -> str:
     """这一笔没记的原因，空串 = 该记。没填 skip_reason 时，name/note 里出现提示词让它写的
@@ -1343,7 +1404,7 @@ def _skipped_note(rows) -> str:
     天猫超市 ¥21.56，原因：只截到一半，看不到实付款」；没有给空串。"""
     parts = []
     for r in rows:
-        cents = yuan_to_cents(r.get("amount") or 0) or 0
+        cents = abs(yuan_to_cents(r.get("amount") or 0) or 0)   # 显示同样不带负号
         amt = f" ¥{cents / 100:.2f}" if cents else ""
         parts.append(f"{r.get('name') or '一笔订单'}{amt}，原因：{_skip_reason(r) or '未说明'}")
     return f"未识别 {len(parts)} 笔：{'；'.join(parts)}" if parts else ""
@@ -1351,7 +1412,9 @@ def _skipped_note(rows) -> str:
 def parse_receipt(path: str, ledger_id: int | None = None) -> dict:
     """图片 → 记账条目（视觉模型识别，提示词见 RECEIPT_PROMPT）。
     返回 {"items": [条目...], "skipped": 说明} 或 {error}。条目字段：type、amount(元，
-    识别不出给 0)、date(图上没有或认不出给今天)、category_name、name、note。skipped 是一句
+    识别不出给 0)、date(图上没有或认不出给今天)、category_name、name、note、ai_meta(识别时的
+    名称 rec、收款方全称 payee)；名称被账本里的修正规则改过的条目另有 fix_from(识别出的名称)。
+    skipped 是一句
     给用户看的说明（图里有但没记的订单：未付款/已取消/退款/截断看不全；以及模型报的卡片张数
     比它列出的多时的一句提示），没有给空串。一条都
     没识别到按 error 返回，说明附在里面。给 ledger_id 时可用分类用该账本一级分类清单
@@ -1397,6 +1460,7 @@ def parse_receipt(path: str, ledger_id: int | None = None) -> dict:
                 drop += [dict(r, skip_reason=reason) for r in keep if not has(r)]
                 keep = [r for r in keep if has(r)]
         items = [_receipt_item(r) for r in keep]
+        apply_name_fixes(ledger_id, items)   # 账本里记过的名称修正（与导入共用，见函数注释）
         skipped = _skipped_note(drop)
         # 模型报的卡片张数比它列出的多：有订单被整个漏掉了（真机上漏过图底不完整的那张）。orders 里
         # 无从知道漏的是哪一笔，只能照实提示还有几笔没识别

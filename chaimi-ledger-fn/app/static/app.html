@@ -136,15 +136,6 @@ try{
             <div class="sub ro-only">这本账是别人共享给你的只读账本 · 可以查账问句，不能记账</div>
           </div>
           <div class="ai-today" id="ai_today"></div>
-          <div class="ai-chips">
-            <button class="ai-chip ro-hide" onclick="aiChip('早饭5块')"><span class="ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2v7a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2V2M7 2v20M21 15V2a5 5 0 0 0-5 5v8h5zM21 15v7"/></svg></span><span class="tx">早饭5块<small>单笔速记</small></span></button>
-            <button class="ai-chip ro-hide" onclick="aiChip('午饭20打车15')"><span class="ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 10 5-10 5L2 7l10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg></span><span class="tx">午饭20打车15<small>一句话多笔</small></span></button>
-            <button class="ai-chip ro-hide" onclick="aiChip('发工资8000')"><span class="ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12V7H5a2 2 0 0 1 0-4h14v4"/><path d="M3 5v14a2 2 0 0 0 2 2h16v-5"/><path d="M18 12a2 2 0 0 0 0 4h4v-4Z"/></svg></span><span class="tx">发工资8000<small>收入速记</small></span></button>
-            <span class="ai-chip-stack">
-              <button class="ai-chip rot-a" onclick="aiChip('本月餐饮多少')"><span class="ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><use href="#ic-chart"/></svg></span><span class="tx">本月餐饮多少<small>查账问句</small></span></button>
-              <button class="ai-chip rot-b" onclick="aiQuickAnalyze()"><span class="ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><use href="#ic-chart"/></svg></span><span class="tx">本月一键分析<small>月度智能报表</small></span></button>
-            </span>
-          </div>
         </div>
         <!-- 对话消息区：仅对话态显示，铺满输入框以上空间 -->
         <div class="msgs" id="ai_msgs">
@@ -315,7 +306,7 @@ try{
               </div>
             </div>
           </div>
-          <div style="display:flex;gap:8px;margin-top:16px;align-items:center">
+          <div id="e_btn_row">
             <button class="btn btn-ghost" id="e_del_btn" style="display:none;color:var(--expense)" onclick="deleteEditTx()">删除</button>
             <span style="flex:1"></span>
             <button class="btn btn-ghost" onclick="txClose()">取消</button>
@@ -568,6 +559,11 @@ try{
         </div>
         <div class="sub" style="margin:8px 0 6px">一级分类按 支出 / 收入 / 不计收支 分组；每个分类下挂它包含的账单来源名，导入时按来源名落到对应分类。点右上「编辑」进入编辑：点分类名改名（流水自动同步），点 × 移除来源，「＋来源」添加</div>
         <div id="catMgr" class="catmgr-root"></div>
+      </div>
+      <div class="card" style="margin-top:14px"><h2 class="st-h2">名称修正</h2>
+        <div class="sub" style="margin:8px 0 6px">图片识别或导入的账单，名称改成对的以后会记到这里（按账本记）：下次再识别或导入到同一个商家，名称直接就是改过的。不要的删掉即可；把那笔流水的名称改回原来的，对应的记录也会撤掉。</div>
+        <table id="nfTable"><thead><tr><th>识别成</th><th>记成</th><th></th></tr></thead><tbody></tbody></table>
+        <div class="sub" id="nfEmpty" style="display:none;margin-top:6px">还没有记录。图片识别或导入后改一次名称就会记下。</div>
       </div>
     </section>
 

@@ -668,7 +668,7 @@ def delete_ledger(lid: int):
     _owner_or_403(lid)
     with dbm.connect() as c:
         # import_batches/ledger_members 一并清（审计发现的历史残余：漏清会留孤儿行）
-        for t in ("transactions", "import_batches", "category_mappings", "categories",
+        for t in ("transactions", "import_batches", "category_mappings", "name_fixes", "categories",
                   "accounts", "attributions", "attribution_groups", "ledger_members"):
             c.execute(f"DELETE FROM {t} WHERE ledger_id=?", (lid,))
         c.execute("DELETE FROM ledgers WHERE id=?", (lid,))
@@ -1374,6 +1374,8 @@ def create_transaction(ledger: int, body: TxIn):
             source=body.source, ai_meta=body.ai_meta,
             order_no=body.order_no, need_confirm=body.need_confirm,
             manual_cat=bool(body.category_id))   # App 记一笔带分类=用户手选
+        # 图片识别的条目（ai_meta 带 rec）在确认卡里改过名称：记下名称修正；别的条目什么都不做
+        ai.learn_name_fix(c, ledger, body.ai_meta, dbm._text_clip("name", body.name))
         if body.refund_for:
             _link_refund(c, tid, body.refund_for, body.amount, confidence=None)
         # 新 expense 可能正是某条待确认退款的原消费（自愈缺口：此前只在 transfer+order_no
@@ -1428,6 +1430,9 @@ def update_transaction(tid: int, body: TxIn):
              dbm._text_clip("note", body.note), dbm._j(body.tags), rp, rp,
              1 if body.need_confirm else 0,
              body.category_id, old["category_id"], tid))
+        # 图片识别的条目改了名称：记下名称修正（ai.learn_name_fix）；name 传 null 是保持原值
+        ai.learn_name_fix(c, old["ledger_id"], dbm.jloads(old["ai_meta"], default={}),
+                          dbm._text_clip("name", body.name if body.name is not None else old["name"]))
         # 金额/日期变了就重算退款对双方的 full/partial 标签（此前停留旧值）
         dbm.refresh_pair_status(c, tid)
         # （income 自动转 transfer：不再计入收入，统计在原消费日扣减，见 DESIGN 8.5.1）
@@ -1738,6 +1743,9 @@ async def import_parse(ledger: int, file: UploadFile = File(...), use_ai: bool =
         deadline = ai.import_deadline()
         ai_status = await asyncio.to_thread(ai.resolve_subcategories_batch, previews, ledger, deadline)
         await asyncio.to_thread(ai.resolve_names_batch, previews, deadline)
+    # 名称修正（与图片识别共用 ai.apply_name_fixes）：解析出的名称是用户以前改过的先照规则改，
+    # 预览行带上原名/交易对方，之后在流水里改名才会记下新规则；重复和无效的行不入库，不掺和
+    ai.apply_name_fixes(ledger, [p for p in previews if not p.get("skip") and not p.get("duplicate")])
     n_counts = _parse_counts(previews)
     return {"filename": file.filename, "total": len(previews), **n_counts,
             "need_confirm": sum(1 for p in previews if p.get("need_confirm") and not p.get("skip")),
@@ -2136,6 +2144,21 @@ def update_mapping(mid: int, body: dict):
     with dbm.connect() as c:
         c.execute("UPDATE category_mappings SET source=? WHERE id=?", (source[:60], mid))
     _bump_rev()
+    return {"ok": True}
+
+# ---------- 名称修正（图片记账/导入共用的改名规则，见 ai.apply_name_fixes / ai.learn_name_fix） ----------
+
+@app.get("/api/name-fixes")
+def list_name_fixes(ledger: int):
+    _ledger_access(ledger)
+    return [dict(r) for r in dbm.connect().execute(
+        "SELECT id, src, name FROM name_fixes WHERE ledger_id=? ORDER BY id", (ledger,))]
+
+@app.delete("/api/name-fixes/{fid}")
+def delete_name_fix(fid: int):
+    _row_ledger("name_fixes", fid)
+    with dbm.connect() as c:
+        c.execute("DELETE FROM name_fixes WHERE id=?", (fid,))
     return {"ok": True}
 
 # ---------- 备份 ----------

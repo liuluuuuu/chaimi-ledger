@@ -478,23 +478,35 @@ function txItemSyncTypeRow(item){   // 翻转后刷新类型行 chip 选中态 /
   const type = item.dataset.type;
   item.querySelectorAll(".txf-types .fchip").forEach(b=>b.classList.toggle("on", b.dataset.t === type));
   const cs = item.querySelector(".txf-cat");
-  cs.innerHTML = txCatOptions(type, +cs.value);
+  // 当前选的分类在目标这一侧的分类列表里才沿用；否则恢复这一侧之前选的（txItemSetType 记的），没有就「未分类」
+  const cur = categories.find(c=>c.id === +cs.value);
+  const fits = !!cur && (type === "transfer" ? cur.type === "transfer" : cur.type === type || !cur.type);
+  cs.innerHTML = txCatOptions(type, fits ? +cs.value : +item.dataset["cat_" + type] || 0);
   item.querySelector(".txf-newcat").style.display = type === "transfer" ? "none" : "";
 }
 // rfGen 声明在 openEdit 旁（openEdit/refundRowSync 共享同一实例，见其注释）
 async function refundRowSync(item){
-  // 单笔弹窗里：transfer + 分类=退款 → 显示「关联到原消费」并按当前填的日期拉封顶候选；否则收起。
+  // 单笔弹窗里两种情况显示「关联到原消费」：transfer + 分类=退款，按当前填的日期拉封顶候选；
+  // 编辑态的收入行，同日同额的支出可能是它的原消费（口径同 openEdit），没有就不显示。其余收起。
   // 候选按拉取瞬间的日期封顶；之后再改日期需重选一次分类刷新（与编辑弹窗打开时拉一次同口径）
   const seq = rfGen.next();
+  const type = item.dataset.type;
   const cat = categories.find(c=>c.id === +item.querySelector(".txf-cat").value);
-  const on = item.dataset.type === "transfer" && cat && cat.name === "退款"
-             && document.querySelectorAll("#txItems .txf-item").length === 1;
+  const single = document.querySelectorAll("#txItems .txf-item").length === 1;
+  const income = type === "income" && !!editTx && editTx.type === "income";
+  const on = single && (income || (type === "transfer" && cat && cat.name === "退款"));
   if(!on){ $("#e_refund_row").style.display = "none"; return; }
-  $("#e_refund_row").style.display = "block";
+  if(!income) $("#e_refund_row").style.display = "block";   // 收入行等确认有同额支出再显示
   const day = (item.querySelector(".txf-date").value || today()).slice(0,10);
-  const list = await fetchExpenseCands(day);
+  let list = await fetchExpenseCands(day, income ? `&from=${day}` : "");
   if(!rfGen.isCurrent(seq)) return;   // 网络乱序：旧请求的候选/选中态不再回填（防陈旧 editRefundSel 滞留）
+  if(income){
+    list = list.filter(x=>x.amount === editTx.amount);
+    if(!list.length){ $("#e_refund_row").style.display = "none"; return; }
+  }
+  $("#e_refund_row").style.display = "block";
   let sel = txMode === "create" ? 0 : (editRefundSel || 0);
+  if(income && !list.some(x=>x.id === sel)) sel = 0;   // 选过的原消费不在新候选里（改过日期）：按「不关联」显示和提交
   if(txMode !== "create"){
     // 与 openEdit 同源：当前关联的原交易不在重拉候选里时置顶，保持显示真实关联——
     // 否则 UI 显示「不关联」、保存却仍提交旧 editRefundSel（所见非所得）；

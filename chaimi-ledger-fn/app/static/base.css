@@ -156,7 +156,7 @@ select,input,textarea{font:inherit;color:var(--fg);border:1px solid var(--border
 /* 占位提示文字：UA 默认灰色不随主题翻转（深色卡片上 ≈1.5:1 不可见），统一走 --muted
    并锁定 opacity——深色 #8A93A8 / 浅色 #6E7686，与 label 同档对比度 */
 ::placeholder{color:var(--muted);opacity:1}
-input:focus,select:focus{outline:2px solid var(--primary-2);outline-offset:1px;border-color:var(--primary-2)}
+input:focus,select:focus,textarea:focus{outline:2px solid var(--primary-2);outline-offset:1px;border-color:var(--primary-2)}
 label{font-size:12px;color:var(--muted);display:block;margin-bottom:4px}
 /* ===== 布局 ===== */
 
@@ -453,7 +453,6 @@ body[data-page="acc"] .gsum{display:none}
 @media (prefers-reduced-motion: reduce){
   *{transition:none!important;animation:none!important}
   .btn::after{display:none}            /* 涟漪靠 transition 收场，停动画后 :active 会白闪一下 */
-  .ai-chip-stack .rot-b{display:none}  /* 双卡轮播的可见性全由 keyframes 控制，停动画须固定显示 rot-a（否则两卡叠字） */
 }
 
 /* ===== 内容区卡片（桌面）：官方应用布局——菜单贴边不吃圆角，主内容区收进

@@ -546,46 +546,57 @@ function txfDateTime(d){   // 任意日期串 → datetime-local 值(YYYY-MM-DDT
   if(s.length <= 10) s = s + " " + new Date().toTimeString().slice(0, 8);
   return s.slice(0, 16).replace(" ", "T");
 }
-function txItemHtml(it, i, n, mode){   // 单张条目卡：多笔才有序号+移除；仅 create 有类型行
+function txItemHtml(it, i, n, mode){   // 单张条目卡：多笔才有序号+移除
   mode = mode || txMode;
   const type = it.type || "expense";
   const transfer = type === "transfer";
-  const showTypes = mode === "create" || transfer;
   const head = n > 1 ? `<div class="txf-head">
         <span class="txf-idx">第 ${i+1} 笔</span>
         <span style="flex:1"></span>
         <button class="icon-btn txf-rm" style="border:none;width:26px;height:26px" title="移除此笔" onclick="txRemoveItem(this)">✕</button>
       </div>` : "";
-  // 编辑已有转账行不显示收支切换（否则改成 expense/income 后两个 chip 都不选中、
-  // 分类还被禁用，成死卡），改为只读标注后仍按 transfer 入库
-  const typeRow = !showTypes ? ""
-    : (transfer && mode === "create") ? `<div class="txf-ro txf-types">转账</div>`
-    : `<div class="filters txf-types">${transfer   // 编辑/确认的转账：给「转账 · 不计收支」chip 可切回
-        ? `<button class="fchip${type==="transfer"?" on":""}" data-t="transfer" onclick="txItemSetType(this)">转账 · 不计收支</button>` : ""}${TX_TYPES
+  // 类型行：新建、编辑、确认都能切支出 / 收入；只有 AI 记账卡里一出来就是转账的条目是只读标注。
+  // 转账行多一个「转账 · 不计收支」chip，切到支出、收入后还能切回
+  const typeRow = transfer && mode === "create" ? `<div class="txf-ro txf-types">转账</div>`
+    : `<div class="filters txf-types">${transfer
+        ? `<button class="fchip on" data-t="transfer" onclick="txItemSetType(this)">转账 · 不计收支</button>` : ""}${TX_TYPES
       .map(x=>`<button class="fchip${x.v===type?" on":""}" data-t="${x.v}" onclick="txItemSetType(this)">${x.t}</button>`).join("")}</div>`;
   const catHtml = txCatOptions(type, it.category_id);
   let attrCur = (it.tags && it.tags.attribution) || "";
   if(!attrCur && mode === "create"){ const u = curUser(); if(u) attrCur = u.name; }
   const dupHtml = it.dup_hint ? `<div class="txf-dup">⚠️ 疑似重复：${esc(dupHintText(it.dup_hint))}，确认前可删此笔</div>` : "";
-  return `<div class="txf-item" data-i="${i}" data-type="${type}">${head}${typeRow}${dupHtml}
+  const fixHtml = it.fix_from ? `<div class="txf-dup">↪ 识别为「${esc(it.fix_from)}」，已按你以前的修改改名</div>` : "";
+  // 名称在第一行、备注在最后一行，都占满一整行（txf-full）；中间六格电脑上三列两行、手机上两列三行。备注是多行框，随内容增高（txNoteGrow）
+  // data-aimeta：图片识别条目的识别信息（txCollect 读回、提交时带给服务端），只在新建的条目卡上
+  return `<div class="txf-item" data-i="${i}" data-type="${type}"${mode === "create" && it.ai_meta ? ` data-aimeta="${esc(JSON.stringify(it.ai_meta))}"` : ""}>${head}${typeRow}${dupHtml}${fixHtml}
       <div class="grid3">
+        <div class="txf-full"><label>名称 <span class="sub" style="font-size:11px">必填</span></label><input class="txf-name" value="${esc(it.name)}" placeholder="品项名，如：早餐"></div>
         <div><label>日期时间</label><input class="txf-date" type="datetime-local" value="${esc(txfDateTime(it.date))}"></div>
-        <div><label>名称 <span class="sub" style="font-size:11px">必填</span></label><input class="txf-name" value="${esc(it.name)}" placeholder="品项名，如：早餐"></div>
-        <div><label>备注</label><input class="txf-note" value="${esc(it.note)}" placeholder="商家/地点（可空），如：肯德基"></div>
-      </div>
-      <div class="grid3">
         <div><label>金额(元)</label><input class="txf-amt" type="number" step="0.01" min="0" inputmode="decimal" style="font-size:20px" value="${it.amount ? fmt(it.amount) : ""}"></div>
         <div><label>分类 <button class="btn btn-ghost txf-newcat" style="padding:2px 8px;font-size:11px;margin-left:4px;${transfer?"display:none":""}" onclick="txItemAddCat(this)" title="新建自定义分类">＋新建</button></label><select class="txf-cat" onchange="txItemCatChange(this)">${catHtml}</select></div>
         <div><label>流水归属 <button class="btn btn-ghost" style="padding:2px 8px;font-size:11px;margin-left:4px" onclick="txItemAddAttr(this)" title="新建用户">＋新建</button></label><select class="txf-attr">${txAttrOptionsHtml(attrCur)}</select></div>
-      </div>
-      <div class="grid3">
         <div><label>订单号</label><input class="txf-order" value="${esc(it.order_no || "")}" placeholder="退款匹配键，可改"></div>
         <div><label>账户</label><select class="txf-acc">${txAccOptions(it.account_id || (mode === "create" ? cashAccId() : 0))}</select></div>
+        <div class="txf-full"><label>备注</label><textarea class="txf-note" rows="1" oninput="txNoteGrow(this)" placeholder="商家/地点（可空），如：肯德基">${esc(it.note)}</textarea></div>
       </div>
     </div>`;
 }
+const _txNoteRO = new ResizeObserver(es => es.forEach(e => txNoteGrow(e.target)));   // 备注框显示出来、宽度变了（转屏、弹窗冒出滚动条、别的行把弹窗撑高）时重新贴合
+function txNoteGrow(el){   // 备注框高度贴合内容：先回到一行，再按内容撑开
+  const ph = el.placeholder; el.placeholder = "字";   // 占位提示不算内容：窄屏上它会折成两行，量的时候换成一个字（全拿掉的话空框会矮 2px）
+  el.style.height = "";
+  if(el.offsetHeight){   // 藏着的时候量不到，留一行高
+    const fit = () => el.style.height = el.scrollHeight + el.offsetHeight - el.clientHeight + "px";   // 边框不算在 scrollHeight 里
+    fit(); fit();   // 量两遍：撑高以后弹窗可能冒出竖向滚动条、卡片跟着变窄，行数会变多
+  }
+  el.placeholder = ph;
+}
+function txNotesFit(root){   // 条目卡渲染完调用（记账弹窗、AI 记账卡）：先手动贴一次（RO 的首帧通知是异步的，等它弹窗第一帧是错高的），以后尺寸变化再由 _txNoteRO 接手
+  root.querySelectorAll(".txf-note").forEach(el => { _txNoteRO.observe(el); txNoteGrow(el); });
+}
 function txItemSetType(btn){
   const item = btn.closest(".txf-item"); if(!item) return;
+  item.dataset["cat_" + item.dataset.type] = item.querySelector(".txf-cat").value;   // 记住这一边选的分类，切回来时恢复
   item.dataset.type = btn.dataset.t;
   txItemSyncTypeRow(item);
   refundRowSync(item);
@@ -669,6 +680,7 @@ function txOpen(mode, opts){   // 打开统一记账弹窗
   $("#e_rcp_file").value = "";
   editRcpSync();
   $("#editMask").classList.add("on");
+  txNotesFit($("#txItems"));   // 备注框按已有内容定高：弹窗显示出来以后才量得到
 }
 function txClose(){   // 关闭并复位状态；DOM 下次 txOpen 时整体重渲染
   _txModalGen.next();   // 关闭也推进世代：editRcpUpload 在途时（上传中关弹窗未再开），
@@ -691,7 +703,8 @@ function txCollect(root){   // 读条目 DOM → 条目数组（金额转分）�
     name: el.querySelector(".txf-name").value.trim() || null,
     note: el.querySelector(".txf-note").value,
     attr: el.querySelector(".txf-attr").value.trim(),
-    order_no: el.querySelector(".txf-order").value.trim() || null
+    order_no: el.querySelector(".txf-order").value.trim() || null,
+    ai_meta: el.dataset.aimeta ? JSON.parse(el.dataset.aimeta) : null   // 图片识别条目才有（见 txItemHtml）
   }));
 }
 async function txPostItems(items, meta){   // 逐笔 POST；失败时抛错并带上已成功笔数 e.ok（避免整卡重试导致重复入库）
@@ -712,7 +725,7 @@ async function txPostItems(items, meta){   // 逐笔 POST；失败时抛错并�
         refund_for: it.refund_for || null,
         receipt_path:(i===0 && meta.receipt) ? meta.receipt : "",     // 小票只挂第一笔
         source: meta.source || "app",
-        ai_meta: meta.aiMeta || {}});
+        ai_meta: it.ai_meta || {}});
       ids.push(r.id);
     }
     return ids;

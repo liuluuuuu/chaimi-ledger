@@ -166,6 +166,10 @@ def _fmt_item(no: int, it: dict) -> str:
             warn = f"⚠️ 同日同额已记「{(dh.get('of') or {}).get('name', '')}」"
         elif dh.get("kind") == "batch":
             warn = f"⚠️ 与第{dh.get('no')}笔重复"
+    fix = _rowget(it, "fix_from")
+    if fix:
+        # 名称被账本里的修正规则改过（ai.parse_receipt）：告诉用户识别出来的是什么（与 App 卡片同一句）
+        warn += ("\n" if warn else "") + f"↪ 识别为「{fix}」，已按你以前的修改改名"
     sub_line = " · ".join(x for x in sub if x)
     return line1 + (f"\n{sub_line}" if sub_line else "") + (f"\n{warn}" if warn else "")
 
@@ -367,6 +371,11 @@ def _commit(s: dict, ledger: int, items: list, attribution: str, text: str,
                     d = it.get("date") or _today()
                     cid = it["category_id"]
                     # name/note 的文本截断在 insert_tx 写库单点完成（与 App 写入同一道）
+                    # time_source:AI 记一笔时间规则——date 带 HH:MM(时段/时刻映射)记 "ai",
+                    # 纯日期记 "none"(显示层据此只显日期,norm_date 补的当前时刻不展示)
+                    meta = {"via": "bot", "chat_text": (text or "")[:200],
+                            "time_source": "ai" if len(d) > 10 else "none"}
+                    meta.update(it.get("ai_meta") or {})   # 图片识别的条目带上识别时的名称、收款方全称
                     dbm.insert_tx(
                         c, ledger, type=ttype, amount=int(it["amount"]),
                         category_id=cid,
@@ -380,10 +389,9 @@ def _commit(s: dict, ledger: int, items: list, attribution: str, text: str,
                         # 与 App 提交同口径（AI 解析分类+用户确认）：打 manual_cat——
                         # 同一语义此前 App 打标、bot 不打，修复可翻 bot 确认行的分类
                         manual_cat=bool(cid),
-                        # time_source:AI 记一笔时间规则——date 带 HH:MM(时段/时刻映射)记 "ai",
-                        # 纯日期记 "none"(显示层据此只显日期,norm_date 补的当前时刻不展示)
-                        ai_meta={"via": "bot", "chat_text": (text or "")[:200],
-                                 "time_source": "ai" if len(d) > 10 else "none"})
+                        ai_meta=meta)
+                    # 图片识别的条目在草稿里改过名称：记下名称修正；别的条目什么都不做
+                    ai.learn_name_fix(c, ledger, it.get("ai_meta"), dbm._text_clip("name", it.get("name") or ""))
         except Exception as e:
             _set_draft(s, items, text)
             applog.get("bot-core").warning(f"入库失败(已留草稿): {type(e).__name__}: {e}")
@@ -557,7 +565,8 @@ def _purge_receipts(items) -> None:
             unlink_receipt(it["receipt_path"])
 
 def _merge_receipts(old_items, new_items) -> None:
-    """编辑回合整组替换草稿后，把旧条目的 receipt_path 迁到新条目，脱离草稿的图片清理。
+    """编辑回合整组替换草稿后，把旧条目的 receipt_path 迁到新条目，脱离草稿的图片清理
+    （图片识别条目的 ai_meta 也照这个对位迁：确认入库时靠它记名称修正）。
     编辑模型上下文不带 receipt_path（_draft_ctx 隐私口径），不迁则确认入库即丢小票关联。
     等长按位次迁（in-place 改字段是主流场景，模型输出保序）；不等长仅同位次
     (type,金额,日期) 未变的条目才迁——增删条目后位次错位，宁可清理文件也不误挂到别的笔。"""
@@ -575,6 +584,8 @@ def _merge_receipts(old_items, new_items) -> None:
         if o.get("receipt_path"):
             it["receipt_path"] = o["receipt_path"]
             carried.add(i)
+        if o.get("ai_meta"):
+            it["ai_meta"] = o["ai_meta"]   # 图片识别的条目：识别时的名称、收款方全称跟着条目走
     _purge_receipts([o for i, o in enumerate(old) if i not in carried])
 
 # ---------- 对话 / 编辑链路 ----------
@@ -828,6 +839,10 @@ def _apply_patch(ledger: int, tid: int, patch: dict) -> str:
         # patch_tx 值域闸（兜住绕过上层校验的 future 调用方）：可读回复而非裸异常
         return f"⚠️ 修改未生效：{e}"
     new = _tx_row(tid, ledger)
+    if "name" in fields:
+        with dbm.connect() as c:   # 图片识别的流水改了名称：记下名称修正（ai.learn_name_fix）
+            ai.learn_name_fix(c, ledger, dbm.jloads(row["ai_meta"], default={}),
+                              dbm._text_clip("name", fields["name"]))
     _bump()
     tip = f"\n⚠️ 日期「{bad_date}」没听懂未修改，请说完整日期（如 11月1号）。" if bad_date else ""
     return "✏️ 已改：" + _fmt_item(0, row) + "\n     → " + _fmt_item(0, new) + tip

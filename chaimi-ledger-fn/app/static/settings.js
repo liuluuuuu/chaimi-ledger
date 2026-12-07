@@ -24,7 +24,7 @@ function stAdminVis(){
 }
 function stLoad(){
   stAdminVis();
-  loadLedgers();loadCatMgr();stAttrs();
+  loadLedgers();loadCatMgr();stAttrs();loadNameFixes();
   loadBotCfg();   // 机器人区块全员可见；账本下拉/成员表服务端按身份收口
   if(stIsAdmin()) { loadCfg();loadBks();loadBkCfg(); }   // /api/backups 等已 admin 门，非管理员不拉
 }
@@ -515,4 +515,22 @@ async function botUnbind(aid){
   await apiSend("/api/bot/ilink/unbind","POST",{account_id:aid});
   _cfgCache = null;   // 解绑改写 chaimi.conf(ilink 凭证)：配置缓存随之失效
   msg("已解绑"); await botMembers();
+}
+
+/* 名称修正表（图片识别/导入的改名规则，按账本记；服务端 GET/DELETE /api/name-fixes）。
+   只读账本不显示删除按钮（ro-hide 随 body[data-ro] 整体收） */
+async function loadNameFixes(){
+  const rows = await api(`api/name-fixes?ledger=${lid()}`);
+  const tb = $("#nfTable tbody");
+  $("#nfEmpty").style.display = rows.length ? "none" : "";
+  tb.innerHTML = rows.map(r => `<tr>
+    <td>${esc(r.src)}</td><td>${esc(r.name)}</td>
+    <td class="ro-hide"><button class="btn btn-ghost" style="padding:2px 10px;font-size:12px" onclick="delNameFix(${r.id})">删除</button></td>
+  </tr>`).join("");
+}
+async function delNameFix(id){
+  if(!await uiConfirm("确定删除这条名称修正？删掉后不再自动改名。", "删除")) return;
+  await api(`api/name-fixes/${id}`, {method:"DELETE"});
+  msg("已删除");
+  loadNameFixes();
 }
