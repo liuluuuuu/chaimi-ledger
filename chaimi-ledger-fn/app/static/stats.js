@@ -331,33 +331,80 @@ function renderTrendCells(trend, trendIsYearly){
   }).join("");
 }
 
-function renderAttribution(attrs){
-  // 归属蝴蝶图 + 可展开列表（中心人名，左=支出右=收入）
+let _statsView = null;   // 统计视图缓存（懒加载，首次从服务端读；attribution|account）
+async function getStatsView(){
+  if(_statsView) return _statsView;
+  try{ const r = await api("/api/stats/view"); _statsView = r.view || "attribution"; }
+  catch(_){ _statsView = "attribution"; }
+  return _statsView;
+}
+async function switchStatsView(view){
+  _statsView = view;
+  apiSend("/api/stats/view", "PUT", {view}).catch(()=>{});
+  document.querySelectorAll(".attr-tab").forEach(b => b.classList.toggle("on", b.dataset.v === view));
+  await refreshStats();
+}
+function renderAttribution(attrs, mode){
+  // 归属/账户蝴蝶图：mode="attribution"(默认)|"account"。蝴蝶图都按用户显示，
+  // 区别在展开明细：归属模式展开成员（原始归属名），账户模式展开各账户支出/收入（也用蝴蝶条）。
+  mode = mode || "attribution";
+  const isAcct = mode === "account";
+  // 说明行跟模式走：归属/账户各显各的（点击和加载恢复两条路都把 mode 传进本函数，此处单点切换）
+  document.querySelectorAll(".attr-sub").forEach(s => s.style.display = s.dataset.v === mode ? "" : "none");
   $("#attrCard").style.display = attrs.length ? "" : "none";
   if(!attrs.length) return;
+  $("#attrTitle").textContent = isAcct ? "账户统计" : "归属统计";
   const maxAmt = Math.max(...attrs.map(a => Math.max(a.expense || 0, a.income || 0)), 1);
-  const barW = v => Math.max(2, (v / maxAmt) * 100);
-  const amtLabel = v => v > 0 ? `<span class="sub" style="font-size:11px;flex-shrink:0;margin:0 6px">${fmt(v)}</span>` : "<span style='width:8px'></span>";
-  // to 排他上界走 rangeDto 单源（与 sumbarDetail/showCategoryDetail 一致）
-  const barClick = (a, dir, type) => `showTxDetail('${qEsc(a.person)} ${dir}明细',{from:'${statRange.from}',to:'${rangeDto(statRange)}',type:'${type}',attribution:'${qEsc(a.person)}'})`;
+  const amtLabel = v => `<span class="sub" style="font-size:11px;flex-shrink:0;margin:0 6px">${fmt(v)}</span>`;
+  const bar = (v, cls, a, dir, type) => {
+    const st = v > 0 ? ` style="width:${Math.max(2, (v / maxAmt) * 100)}%"` : "";
+    const oc = ` onclick="showTxDetail('${qEsc(a.person)} ${dir}明细',{from:'${statRange.from}',to:'${rangeDto(statRange)}',type:'${type}',attribution:'${qEsc(a.person)}'})"`;
+    return `<div class="attr-b-bar${v > 0 ? "" : " zero"} ${cls}"${st}${oc}></div>`;
+  };
+  const bflyRows = items => items.map(a => `
+      <div class="attr-b-row">
+        <div class="attr-b-half left">${amtLabel(a.expense)}${bar(a.expense, "exp", a, "支出", "expense")}</div>
+        <div class="attr-b-center">${esc(a.person)}</div>
+        <div class="attr-b-half">${bar(a.income, "inc", a, "收入", "income")}${amtLabel(a.income)}</div>
+      </div>`).join("");
   $("#attrButterfly").innerHTML =
     `<div class="attr-b-axis"><span class="l">← 支出</span><span class="c"></span><span class="r">收入 →</span></div>` +
-    attrs.map((a, i) => `
-      <div class="attr-b-row">
-        <div class="attr-b-half left">${amtLabel(a.expense)}<div class="attr-b-bar exp" style="width:${barW(a.expense)}%" onclick="${barClick(a, "支出", "expense")}"></div></div>
-        <div class="attr-b-center" onclick="attrDetailToggle(${i})">${esc(a.person)}</div>
-        <div class="attr-b-half"><div class="attr-b-bar inc" style="width:${barW(a.income)}%" onclick="${barClick(a, "收入", "income")}"></div>${amtLabel(a.income)}</div>
-      </div>`).join("");
-  // 下方保留可展开列表（分组/成员明细）
+    bflyRows(attrs);
+  // 下方可展开列表：两种模式都显示「N 个归属 · N 笔」，展开后用蝴蝶条渲染明细
   const sums=x=>`<div class="num"><span class="c-exp">−${fmt(x.expense)}</span>&nbsp;·&nbsp;<span class="c-inc">+${fmt(x.income)}</span></div>`;
   $("#attrList").innerHTML = attrs.map((a,i)=>{
-    const sub=a.group?`${a.members.length} 个归属 · ${a.cnt} 笔 ▸`:`${a.cnt} 笔`;
-    const head=`<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;${a.group?"cursor:pointer;":""}border-bottom:1px solid rgba(128,128,128,.15)"${a.group?` onclick="attrDetailToggle(${i})"`:""}>
+    const detail = isAcct ? a.accounts.map(m => ({...m, person: m.account})) : a.members;
+    const expandable = isAcct || a.group;
+    const acctCount = isAcct ? a.accounts.length : (a.group ? a.members.length : 0);
+    const unit = isAcct ? "个账户" : "个归属";
+    const sub = isAcct
+      ? `${acctCount} 个账户 · ${a.cnt} 笔 ▸`
+      : (a.group ? `${a.members.length} 个归属 · ${a.cnt} 笔 ▸` : `${a.cnt} 笔`);
+    const head=`<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;${expandable?"cursor:pointer;":""}border-bottom:1px solid rgba(128,128,128,.15)"${expandable?` onclick="attrDetailToggle(${i})"`:""}>
       <div><b>${esc(a.person)}</b>&nbsp;<span class="sub">${sub}</span></div>${sums(a)}</div>`;
-    if(!a.group)return head;
-    return head+`<div id="attrDetail${i}" style="display:none">${a.members.map(m=>
-      `<div style="display:flex;justify-content:space-between;align-items:center;padding:5px 0 5px 14px;border-bottom:1px dashed rgba(128,128,128,.15)">
-        <div><span class="sub">${esc(m.person)}</span>&nbsp;<span class="sub">${m.cnt} 笔</span></div>${sums(m)}</div>`).join("")}</div>`;
+    if(!expandable)return head;
+    const dMax = Math.max(...detail.map(m => Math.max(m.expense || 0, m.income || 0)), 1);
+    const dBar = (v, cls, m, dir, type) => {
+      const st = v > 0 ? ` style="width:${Math.max(2, (v / dMax) * 100)}%"` : "";
+      // 下钻口径随模式：账户模式=所属用户（a.person：组行是组名、未归组是归属原文，attribution
+      // 单参经服务端双路径/剥平台后缀两种都能对上）+ 该账户；漏掉所属用户这层，别人名下的
+      // 同名账户会被混进同一条明细（真机：002 的支付宝里混进 003 的）。
+      // 归属模式=成员统计键「归属名·平台」（手动/AI 无平台=用户名），服务端剥后缀按原始名+来源过滤
+      const who = isAcct ? `attribution:'${qEsc(a.person)}',account:'${qEsc(m.account)}'`
+                         : `attribution:'${qEsc(m.person)}'`;
+      const oc = ` onclick="showTxDetail('${qEsc(m.person)} ${dir}明细',{from:'${statRange.from}',to:'${rangeDto(statRange)}',type:'${type}',${who}})"`;
+      return `<div class="attr-b-bar sm${v > 0 ? "" : " zero"} ${cls}"${st}${oc}></div>`;
+    };
+    const dAmt = v => `<span class="sub" style="font-size:11px;flex-shrink:0;margin:0 4px">${fmt(v)}</span>`;
+    const dRows = detail.map(m => `
+      <div style="display:flex;align-items:center;gap:6px;padding:4px 0 4px 14px">
+        <div style="flex:1;display:flex;align-items:center;min-width:0;justify-content:flex-end">${dAmt(m.expense)}${dBar(m.expense, "exp", m, "支出", "expense")}</div>
+        <div style="width:130px;text-align:center;font-size:12px;flex-shrink:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(m.person)}">${esc(m.person)}</div>
+        <div style="flex:1;display:flex;align-items:center;min-width:0">${dBar(m.income, "inc", m, "收入", "income")}${dAmt(m.income)}</div>
+      </div>`).join("");
+    return head+`<div id="attrDetail${i}" style="display:none">
+      <div style="display:flex;font-size:10px;color:var(--muted);padding:2px 0 2px 14px"><span style="flex:1;text-align:right">← 支出</span><span style="width:130px;text-align:center"></span><span style="flex:1">收入 →</span></div>
+      ${dRows}</div>`;
   }).join("");
 }
 
@@ -410,12 +457,14 @@ async function refreshStats(){
     else renderTrendCells(trend, trendIsYearly);
   }
   // 口径与 range 系列相同（to 经 rangeDto 单源转排他上界）
+  const view = await getStatsView();
   let attrs = [];
   try{
     attrs = await scopeApi(`/api/stats/attribution?ledger=${lid()}&from=${statRange.from}&to=${encodeURIComponent(rangeDto(statRange))}`);
   }catch(e){ console.warn("归属统计加载失败，蝴蝶图将缺省", e); }
   if(!isFresh()) return;   // 归属请求也可能迟到：过期即不渲蝴蝶图/图例
-  renderAttribution(attrs);
+  renderAttribution(attrs, view);
+  document.querySelectorAll(".attr-tab").forEach(b => b.classList.toggle("on", b.dataset.v === view));
   // 空态与卡片可见性
   const noData = !cats.length && !trend.length && !attrs.length;
   $("#statsEmpty").textContent = `${sbLabel(statRange)} · 暂无数据`;   // 空态文案随范围（月/年/全部/自定义），不写死"本月"

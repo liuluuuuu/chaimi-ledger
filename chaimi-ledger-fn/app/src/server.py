@@ -1009,13 +1009,21 @@ def delete_attr_group(gid: int):
 @app.get("/api/attributions")
 def list_attributions(ledger: int):
     _ledger_access(ledger)
-    return [dict(r) for r in dbm.connect().execute(
+    # display：归属名·平台（平台从流水推导，多平台「、」连；无流水的名字回落纯名）——
+    # 设置页名单与归属统计的成员条形同口径显示；name 字段保持原文，归组的 PUT 按行 id 不受影响
+    plats = dbm.attribution_platforms(dbm.connect(), ledger)
+    rows = [dict(r) for r in dbm.connect().execute(
         "SELECT a.*, g.name AS group_name FROM attributions a "
         "LEFT JOIN attribution_groups g ON a.group_id=g.id "
         "WHERE a.ledger_id=? ORDER BY a.id", (ledger,))]
+    for r in rows:
+        p = plats.get(r["name"])
+        r["display"] = f"{r['name']}·{'、'.join(p)}" if p else r["name"]
+    return rows
 
 class AttrGroupSetIn(BaseModel):
     group_id: int | None = None
+
 
 @app.put("/api/attributions/{aid}")
 def update_attribution(aid: int, body: AttrGroupSetIn):
@@ -1219,7 +1227,7 @@ _TX_HEAD = ("SELECT t.*, c.name AS category_name, a.name AS account_name, "
 
 def _tx_conditions(ledger: int, _from: str, to: str, type: str, category: int,
                    need_confirm: bool, q: str, renqing_name: str, attribution: str,
-                   with_refunds: bool, ids: str, user: int = 0) -> list[tuple[str, list]]:
+                   with_refunds: bool, ids: str, user: int = 0, account: str = "") -> list[tuple[str, list]]:
     """list_transactions 的筛选收集：以 (SQL 片段, 参数表) 二元组返回，片段与参数
     同组维护（此前两列平行 append，category 分支一次追加 7 个参数对位 7 个 ?，
     加筛选要同步两处）。"""
@@ -1291,17 +1299,29 @@ def _tx_conditions(ledger: int, _from: str, to: str, type: str, category: int,
         conds.append((f"AND {dbm.RENQING_NAME_SQL} = ?", [renqing_name]))
     if attribution:
         # 归属下钻（统计页蝴蝶图条形）：与 /api/stats/attribution 同口径。
-        # 分组行传组名（_ATTR_EXPR 双路径：名单映射/直名建组）；未分组行传
-        # 「归属名·平台」统计键，剥后缀反解回 source 一并过滤
+        # 分组行传组名 → _ATTR_EXPR 按显示名匹配（双路径：名单映射/直名建组）。
+        # 展开明细的成员行传「归属名·平台」统计键 → 剥后缀反解回 source 一并过滤，
+        # 归属名按【原始归属名】（dbm.jx 取 tags 原文）匹配而非显示名：组员在组行里
+        # 显示名已解析成组名（liumingyu1015 → 大宝），拿原始名比显示名永远是空集
+        # （真机：归属模式展开的成员条形打开全空）；未归组的显示名=原文，不受影响
         base, _, plat = attribution.rpartition("·")
         src = {cn: s for s, cn in dbm.PLATFORM_CN.items()}.get(plat)
-        if not src:
-            base = attribution
-        conds.append((f"AND {_ATTR_EXPR}=?", [base]))
         if src:
+            conds.append((f"AND {dbm.jx('t.tags')}=?", [base]))
             conds.append(("AND t.source=?", [src]))
+        else:
+            conds.append((f"AND {_ATTR_EXPR}=?", [attribution]))
     # 范围条「按用户筛选」（记账用户=归属组 id），与其余筛选正交叠加
     conds.append(dbm.user_frag(user, _ATTR_OWNER))
+    if account == dbm.UNCATEGORIZED_ACCOUNT:
+        # 账户模式展开的「未指定」条形下钻：显示名由 db.UNCATEGORIZED_ACCOUNT 打给无账户行，
+        # 这里翻译回 account_id IS NULL（有账户行就不可能带这个名，除非用户自建同名账户——
+        # 那种账户在统计里会被无账户行并成同一桶，下钻口径随桶，不为此加区分）
+        conds.append(("AND t.account_id IS NULL", []))
+    elif account:
+        # 账户名筛选（统计页账户模式展开条形下钻）：按账户名精确匹配
+        conds.append(("AND t.account_id IN (SELECT id FROM accounts WHERE ledger_id=? AND name=?)",
+                      [ledger, account]))
     return conds
 
 def _refund_origin_dict(r) -> dict | None:
@@ -1321,7 +1341,7 @@ def _refund_origin_dict(r) -> dict | None:
 @app.get("/api/transactions")
 def list_transactions(ledger: int, _from: str = Query("", alias="from"), to: str = "", type: str = "",
                       category: int = 0, need_confirm: bool = False, q: str = "",
-                      renqing_name: str = "", attribution: str = "",
+                      renqing_name: str = "", attribution: str = "", account: str = "",
                       with_refunds: bool = False,
                       ids: str = "", page: int = 1, page_size: int = 50, user: int = 0):
     _ledger_access(ledger)
@@ -1329,7 +1349,7 @@ def list_transactions(ledger: int, _from: str = Query("", alias="from"), to: str
     page = max(1, min(page, 10 ** 7))
     page_size = max(1, min(page_size, 500))
     conds = _tx_conditions(ledger, _from, to, type, category, need_confirm,
-                           q, renqing_name, attribution, with_refunds, ids, user)
+                           q, renqing_name, attribution, with_refunds, ids, user, account)
     where = _TX_HEAD + " " + " ".join(frag for frag, _ in conds)
     args = [ledger] + [a for _, params in conds for a in params]
     # 全量过滤集一次聚合（COUNT+三类合计单遍扫描，此前 COUNT 与 GROUP BY 各扫一遍）：
@@ -1652,13 +1672,48 @@ def stats_category_range(ledger: int, _from: str = Query("", alias="from"), to: 
 
 def _attribution_rows(ledger: int, _from: str, to: str, user: int = 0) -> list[dict]:
     """归属汇总：db.attribution_rows 唯一实现（统计页 /api/stats/attribution、导出 xlsx
-    「归属统计」sheet、AI 对话查账 kind=attribution 共用）。to 为排他上界。"""
-    return dbm.attribution_rows(dbm.connect(), ledger, *_span(_from, to), user)
+    「归属统计」sheet、AI 对话查账 kind=attribution 共用）。to 为排他上界。
+    附带 accounts 字段（每用户名下各账户支出/收入明细，账户模式展开用）。"""
+    dfrom, dto = _span(_from, to)
+    rows = dbm.attribution_rows(dbm.connect(), ledger, dfrom, dto, user)
+    acct = dbm.attribution_accounts(dbm.connect(), ledger, dfrom, dto, user)
+    by_person = {}
+    for a in acct:
+        by_person.setdefault(a["person"], []).append(a)
+    for r in rows:
+        r["accounts"] = by_person.get(r["person"], [])
+    return rows
 
 @app.get("/api/stats/attribution")
 def stats_attribution(ledger: int, _from: str = Query("", alias="from"), to: str = "", user: int = 0):
     _ledger_access(ledger)
     return _attribution_rows(ledger, _from, to, user)
+
+@app.get("/api/stats/account")
+def stats_account_butterfly(ledger: int, _from: str = Query("", alias="from"), to: str = "", user: int = 0):
+    """账户蝴蝶图数据：与归属统计同结构（person=账户名），按账户聚合。
+    统计页切到「账户」视图时前端取此端点渲染。"""
+    _ledger_access(ledger)
+    dfrom, dto = _span(_from, to)
+    return dbm.account_butterfly_rows(dbm.connect(), ledger, dfrom, dto, user)
+
+class StatsViewIn(BaseModel):
+    view: str
+
+@app.get("/api/stats/view")
+def get_stats_view():
+    return {"view": dbm.connect().execute(
+        "SELECT value FROM app_meta WHERE key='stats_view'").fetchone()[0]
+        if dbm.connect().execute("SELECT 1 FROM app_meta WHERE key='stats_view'").fetchone()
+        else "attribution"}
+
+@app.put("/api/stats/view")
+def set_stats_view(body: StatsViewIn):
+    if body.view not in ("attribution", "account"):
+        raise HTTPException(400, "无效视图")
+    conn = dbm.connect()
+    conn.execute("INSERT OR REPLACE INTO app_meta(key, value) VALUES('stats_view', ?)", (body.view,))
+    conn.commit()
 
 @app.get("/api/stats/renqing")
 def stats_renqing(ledger: int):
@@ -1956,21 +2011,22 @@ def _neut(v) -> str:
     return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
 
 def _export_table(rows, cur_code: str) -> list:
-    """导出表（CSV/xlsx 共用）：13 列格式——流水卡片上可见的数据 + 导出回环管道列。
+    """导出表（CSV/xlsx 共用）：14 列格式——流水卡片上可见的数据 + 导出回环管道列。
     金额保留分→元的换算由调用方格式化；交易名称=name（回落备注/分类，与卡片标题同口径）；
-    流水归属=解析后名字（有组显组名）；账户=支付账户（收款账户为旧代列不再写出，
-    导入侧模板仍认——已下载的旧导出文件重导照常还原转账两端）；
+    流水归属=解析后名字（有组显组名，人读）；原始归属=标签原文（回环管道列：重导回本
+    应用时按它还原成员明细，流水归属显示名会丢成员维度）；账户=支付账户（收款账户为
+    旧代列不再写出，导入侧模板仍认——已下载的旧导出文件重导照常还原转账两端）；
     流水ID/退款关联——导出回环：导入时按 ID 直连退款对，无需重新匹配。
     用户/账单可控的文本列一律 _neut 中和；日期/金额/ID 等本源列不涉及。
     cur_code 由调用方传入（/api/export 单查 ledgers 行共用）。"""
     type_map = {"expense": "支出", "income": "收入", "transfer": "不计收支"}
     C = pt.EXPORT_COLUMNS   # 列名与 export 模板单源（platform_templates），改列名只动一处
     return [[C["date"], C["name"], C["amount"], "币种", C["flow"], C["type"],
-             C["pay"], C["attribution"], C["note"], C["order"],
+             C["pay"], C["attribution"], C["attribution_raw"], C["note"], C["order"],
              C["origin_source"], C["export_id"], C["export_ref"]]] + [
         [r["date"], _neut(r["name"] or r["note"] or r["category"] or ""), r["amount"] / 100, cur_code,
          type_map.get(r["type"], r["type"]), _neut(r["category"] or ""), _neut(r["account"] or ""),
-         _neut(r["attr_display"] or ""), _neut(r["note"] or ""), _neut(r["order_no"] or ""), _neut(r["source"] or ""),
+         _neut(r["attr_display"] or ""), _neut(r["attr_raw"] or ""), _neut(r["note"] or ""), _neut(r["order_no"] or ""), _neut(r["source"] or ""),
          r["id"], r["refund_for"] or ""] for r in rows]
 
 @app.get("/api/receipts/export")
@@ -2060,7 +2116,7 @@ def export(ledger: int, _from: str = Query("", alias="from"), to: str = "", form
     _ledger_access(ledger)
     sql = ("SELECT t.id, t.refund_for, t.date, t.type, t.amount, t.name, c.name AS category, "
            "a.name AS account, t.note, "
-           "t.order_no, t.source, t.tags, " + _ATTR_DISPLAY + " "
+           "t.order_no, t.source, t.tags, " + dbm.jx("t.tags") + " AS attr_raw, " + _ATTR_DISPLAY + " "
            "FROM transactions t "
            "LEFT JOIN categories c ON t.category_id=c.id "
            "LEFT JOIN accounts a ON t.account_id=a.id "

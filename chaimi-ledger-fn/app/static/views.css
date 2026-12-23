@@ -7,8 +7,10 @@ body[data-ro] .ro-hide{display:none!important}
 .ro-only{display:none}
 body[data-ro] .ro-only{display:block}
 
-/* ===== 归属蝴蝶图（方案 U：中心人名，左红=支出右绿=收入） ===== */
+/* ===== 归属/账户蝴蝶图（中心名称，左红=支出右绿=收入） ===== */
 .attr-butterfly{margin-top:10px}
+.attr-tab{border:1px solid var(--border);border-radius:10px;padding:1px 10px;font-size:11px;cursor:pointer;background:transparent;color:var(--muted);vertical-align:middle}
+.attr-tab.on{background:var(--primary);color:#fff;border-color:var(--primary)}
 .attr-b-axis{display:flex;font-size:11px;color:var(--muted);margin-bottom:4px}
 .attr-b-axis .l{flex:1;text-align:right}
 .attr-b-axis .c{width:60px}
@@ -20,8 +22,11 @@ body[data-ro] .ro-only{display:block}
 .attr-b-bar:hover{opacity:.8}
 .attr-b-bar.exp{background:var(--expense)}
 .attr-b-bar.inc{background:var(--income)}
+.attr-b-bar.sm{height:14px;min-width:14px}   /* 展开明细里的小号条 */
+.attr-b-bar.zero{width:8px;min-width:0;padding:0 2px;flex:none}   /* 金额为 0 的侧：固定 8px 小条，放开基类的宽度下限和内距 */
 .attr-b-center{width:60px;text-align:center;font-size:13px;font-weight:600;flex-shrink:0;cursor:pointer}
 .attr-b-center:hover{color:var(--primary)}
+.attr-sub{margin-left:8px}   /* 归属/账户各一句的说明行（app.html 两个 span，renderAttribution 按模式切换显隐） */
 
 /* ===== AI 记一笔 ===== */
 /* AI 页占满 .main 剩余高（.main 已是纵向 flex，gbar 在流内占掉顶栏高） */

@@ -18,7 +18,7 @@
   category_split   分类列按分隔符拆多分类（首段为 source_category，余段 extra_categories）
   two_pass         导出回环：按 col.export_id/export_ref 批内直连退款对（负序号协议）
   pay_split        支付账户按分隔符拆出收款账户（导出 " & "）
-  attribution_col  归属直取列（导出 流水归属）
+  attribution_col  归属直取列（导出 原始归属/流水归属 两代列名，先取原始归属）
   skip_zero_reason 0 元行的 skip 理由（缺省「0 元行」；零额行入库会被拒收，一律 skip）
   note_strip       备注占位清理（美团 "/"）
   amount_mode      lenient=parse_cents 宽松取绝对值（内置平台）；strict=失败标 skip、取绝对值
@@ -32,10 +32,14 @@ from __future__ import annotations
 # attribution_col 全部引用同一份（导出文件须被自家模板命中，tests 有契约断言），改列名只动这里
 # pay_legacy / to_account 为旧代列：新导出不再写出（小票列恒空已删、收款账户列随删），
 # 仅保留在模板 col 里作别名——用户手里已下载的旧导出文件重导时照常取值（同 pay_legacy 待遇）
+# attribution_raw（原始归属=标签原文）：新导出写出的列——旧版导出的归属列写的是解析后的
+# 显示名（有组显组名），回导会把组员标签并成组名、丢失成员明细；带原文回导才还原。导入时
+# attribution_col 别名先取它、空则回落「流水归属」（旧文件无此列照旧读显示名）
 EXPORT_COLUMNS = {
     "date": "交易时间", "name": "交易名称", "amount": "交易金额", "flow": "流水类型",
     "type": "支出类型/收入类型", "pay": "支付账户", "pay_legacy": "支付方式/收款方式",
-    "to_account": "收款账户", "attribution": "流水归属", "note": "备注", "order": "订单号",
+    "to_account": "收款账户", "attribution": "流水归属", "attribution_raw": "原始归属",
+    "note": "备注", "order": "订单号",
     "origin_source": "来源", "export_id": "流水ID", "export_ref": "退款关联",
 }
 
@@ -136,7 +140,7 @@ PLATFORM_TEMPLATES = [
                         EXPORT_COLUMNS["type"], EXPORT_COLUMNS["note"]],
         "two_pass": True,
         "pay_split": " & ",
-        "attribution_col": EXPORT_COLUMNS["attribution"],
+        "attribution_col": [EXPORT_COLUMNS["attribution_raw"], EXPORT_COLUMNS["attribution"]],
         "amount_mode": "lenient",
     },
     {

@@ -221,6 +221,10 @@ DEFAULT_MAPPINGS = [
 # 导入平台 source → 中文名（attribution_rows 的 _PLAT SQL 与 server 归属下钻反解共用单源；
 # 新增平台改这里一处即可，两边不会漂移）
 PLATFORM_CN = {"alipay": "支付宝", "wechat": "微信", "jd": "京东", "meituan": "美团"}
+# 同一映射的 SQL 版（source → 平台中文名，无平台得空串）：attribution_rows 的统计键后缀、
+# attribution_platforms 的名单平台推导共用这一份
+_PLAT_CN_CASE = "CASE t.source " + " ".join(
+    f"WHEN '{s}' THEN '{cn}'" for s, cn in PLATFORM_CN.items()) + " ELSE '' END"
 
 # transfer 子类（7.6，不计收支；存 tags.transfer_sub）
 DEFAULT_TRANSFER_SUB = "账户转账"   # 无映射时的兜底子类（import_classify 两处；前端 core.js TX_SUB_DEFAULT 单点，import/ai 展示共用）
@@ -536,6 +540,7 @@ def _m_account_tail_2026_11(conn: sqlite3.Connection) -> None:
                 conn.execute("UPDATE accounts SET sort=? WHERE id=?", (nxt, r["id"]))
             seen = max(seen, s)
 
+
 _MIGRATIONS = [
     ("m_housing_2026_10", _m_housing_2026_10),
     ("m_localtime_2026_11", _m_localtime_2026_11),
@@ -670,6 +675,9 @@ def stats_category(conn: sqlite3.Connection, ledger_id: int, month: str, flow_ty
 # 「未分类」桶名单源：stats 饼图的无分类行与流水列表 category=-1 过滤（server）、前端
 # showCategoryDetail 的下钻特判（ledger.js）共用同一名字，三处不漂移
 UNCATEGORIZED_NAME = "未分类"
+# 「未指定」账户标签单源：账户维度聚合（attribution_accounts / account_butterfly_rows）给
+# 无账户行打的显示名，也是该条形下钻时 server 翻译成 account_id IS NULL 的哨兵值
+UNCATEGORIZED_ACCOUNT = "未指定"
 
 def stats_category_range(conn: sqlite3.Connection, ledger_id: int, dfrom: str, dto: str,
                          flow_type: str = "expense", user: int = 0) -> list[dict]:
@@ -758,10 +766,10 @@ def attribution_rows(conn: sqlite3.Connection, ledger_id: int, dfrom: str, dto: 
     """归属汇总：先按统计键、再按归属分组两级聚合（统计页 /api/stats/attribution、
     导出 xlsx 归属 sheet、AI 对话查账 kind=attribution 三方共用，唯一实现防口径漂移）。
     有组的归属并成一行（person=组名，members=成员明细），无组按统计键单列；
-    统计键 = 归属名[·平台]——app 手动/AI 记账保持纯归属名（同一人手动与平台账单分列），
-    导入平台账单带平台后缀。dfrom 含端、dto 排他上界（与其他 stats_* 一致）。"""
-    _PLAT = "CASE t.source " + " ".join(
-        f"WHEN '{s}' THEN '{cn}'" for s, cn in PLATFORM_CN.items()) + " ELSE '' END"
+    统计键 = 归属标签原文[·平台]——手动/AI/机器人记账（标签=用户名）显示为用户名、
+    不带平台；导入的账单带平台后缀，同一归属名在不同平台各算一条。
+    dfrom 含端、dto 排他上界（与其他 stats_* 一致）。"""
+    _PLAT = _PLAT_CN_CASE
     _attr = jx("t.tags")
     _person = (f"{_attr} || "
                f"CASE WHEN {_PLAT}='' THEN '' ELSE '·' || {_PLAT} END")
@@ -801,6 +809,59 @@ def attribution_rows(conn: sqlite3.Connection, ledger_id: int, dfrom: str, dto: 
     out = list(groups.values()) + plain
     out.sort(key=lambda r: (r["expense"], r["income"]), reverse=True)
     return out
+
+def attribution_platforms(conn: sqlite3.Connection, ledger_id: int) -> dict[str, list[str]]:
+    """每个原始归属名出现过的平台（中文名，按流水里首次出现序）：设置页名单按
+    「归属名·平台」显示用（2026-12-17 用户口径，与归属统计的成员条形一致）。
+    只看收/支行；无平台的手动/机器人行不掺进来，无流水的名字不在返回里（显示回落纯名）。"""
+    _PLAT = _PLAT_CN_CASE
+    _attr = jx("t.tags")
+    out: dict[str, list[str]] = {}
+    for r in conn.execute(
+            f"SELECT {_attr} AS name, {_PLAT} AS plat FROM transactions t "
+            "WHERE t.ledger_id=? AND t.type IN ('expense','income') "
+            f"AND {_attr} IS NOT NULL AND TRIM({_attr})!=''",
+            (ledger_id,)):
+        if not r["plat"]:
+            continue
+        seen = out.setdefault(r["name"], [])
+        if r["plat"] not in seen:
+            seen.append(r["plat"])
+    return out
+
+
+def attribution_accounts(conn: sqlite3.Connection, ledger_id: int,
+                         dfrom: str, dto: str, user: int = 0) -> list[dict]:
+    """每个用户名下各账户的支出/收入/笔数（统计页账户模式展开明细用）。
+    person 与 attribution_rows 的行键同一个表达式：分组行=组名（名单路径/同名路径），
+    未归组行=「归属原文·平台」统计键——两边键必须一致，账户明细才挂得回归属行
+    （此前未归组只按归属原文，带平台后缀的行键配不上，账户模式展开未归组行一条都对不上）。
+    返回扁平列表 [{person, account, cnt, expense, income}]，调用方按 person 分组挂到归属行。
+    dfrom 含端、dto 排他上界。"""
+    _attr = jx("t.tags")
+    _person = (f"COALESCE(gx.name, g2.name, "
+               f"{_attr} || CASE WHEN {_PLAT_CN_CASE}='' THEN '' ELSE '·' || {_PLAT_CN_CASE} END)")
+    ufrag, uargs = user_frag(user, "t.tags")
+    return [dict(r) for r in conn.execute(
+        "SELECT " + _person + " AS person, "
+        "COALESCE(a.name, '" + UNCATEGORIZED_ACCOUNT + "') AS account, "
+        "COUNT(*) AS cnt, "
+        "SUM(CASE WHEN t.type='expense' THEN t.amount ELSE 0 END) AS expense, "
+        "SUM(CASE WHEN t.type='income'  THEN t.amount ELSE 0 END) AS income "
+        "FROM transactions t "
+        "LEFT JOIN accounts a ON a.id=t.account_id "
+        "LEFT JOIN attributions ax ON ax.ledger_id=t.ledger_id "
+        f"AND ax.name={_attr} "
+        "LEFT JOIN attribution_groups gx ON gx.id=ax.group_id "
+        "LEFT JOIN attribution_groups g2 ON g2.ledger_id=t.ledger_id "
+        f"AND g2.name={_attr} "
+        "WHERE t.ledger_id=? AND t.type IN ('expense','income') "
+        f"AND t.date>=? AND t.date<?{ufrag} "
+        f"AND {_attr} IS NOT NULL "
+        f"AND TRIM({_attr})!='' "
+        "GROUP BY person, t.account_id "
+        "ORDER BY person, expense DESC",
+        (ledger_id, dfrom, dto, *uargs))]
 
 # 人情往来取数口径：一级分类为「人情往来」（收支两侧同名分类都算）；
 # 名称取 COALESCE(name, note)，与流水列表的人情明细过滤（server.list_transactions）共用
@@ -897,6 +958,24 @@ def account_income_map(conn: sqlite3.Connection, ledger_id: int,
         "SELECT account_id, SUM(amount) FROM transactions "
         f"WHERE ledger_id=? AND type='income'{frag} GROUP BY account_id",
         (ledger_id, *bounds))}
+
+def account_butterfly_rows(conn: sqlite3.Connection, ledger_id: int,
+                           dfrom: str, dto: str, user: int = 0) -> list[dict]:
+    """账户蝴蝶图数据：与 attribution_rows 同结构（person=账户名, cnt, expense, income），
+    但按付款/收款账户聚合而非归属标签。收入记在收款账户、支出记在付款账户，未指定
+    账户的归入「未指定」。dfrom 含端、dto 排他上界。统计页账户视图与导出共用。"""
+    ufrag, uargs = user_frag(user)
+    return [dict(r) for r in conn.execute(
+        "SELECT COALESCE(a.name, '" + UNCATEGORIZED_ACCOUNT + "') AS person, COUNT(*) AS cnt, "
+        "COALESCE(SUM(CASE WHEN t.type='expense' THEN t.amount END),0) AS expense, "
+        "COALESCE(SUM(CASE WHEN t.type='income' THEN t.amount END),0) AS income "
+        "FROM transactions t "
+        "LEFT JOIN accounts a ON a.id=t.account_id "
+        "WHERE t.ledger_id=? AND t.type IN ('expense','income') "
+        "AND t.date>=? AND t.date<?" + ufrag +
+        " GROUP BY t.account_id "
+        "ORDER BY expense DESC, income DESC, person",
+        (ledger_id, dfrom, dto, *uargs))]
 
 def tx_to_dict(row: sqlite3.Row) -> dict:
     d = dict(row)

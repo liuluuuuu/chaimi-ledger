@@ -235,10 +235,11 @@ async function stAttrs(){   // 用户设置：拉取与状态解析走 loadAttrs
   const sel=v=>`<option value=""${v?"":" selected"}>未分组</option>`
     +gs.map(g=>`<option value="${g.id}"${v===g.id?" selected":""}>${esc(g.name)}</option>`).join("");
   document.querySelector("#attrMngTable tbody").innerHTML=ats.map(a=>
-    `<tr><td style="vertical-align:middle">${esc(a.name)}</td>
+    `<tr><td style="vertical-align:middle">${esc(a.display)}</td>
      <td><select${isRo() ? " disabled" : ""} onchange="setAttrGroup(${a.id},this.value)">${sel(a.group_id)}</select></td></tr>`).join("")
     ||'<tr><td colspan="2" class="sub">暂无原始归属，账单导入后自动出现</td></tr>';
 }
+
 function avatarDD(id, el){
   const g=attrGroups.find(x=>x.id===id);if(!g)return;
   _popHide();

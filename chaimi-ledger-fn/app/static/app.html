@@ -331,8 +331,13 @@ try{
     <!-- ===== 统计 ===== -->
     <section class="page" id="tab-stats">
       <div class="card chart-card" id="attrCard" style="display:none">
-        <b>归属统计</b>
-        <span class="sub" style="margin-left:8px">左红=支出 右绿=收入 · 条长按比例 · 点击名称看明细</span>
+        <b id="attrTitle">归属统计</b>
+        <span style="margin-left:6px">
+          <button class="attr-tab" data-v="account" onclick="switchStatsView('account')">账户</button>
+          <button class="attr-tab on" data-v="attribution" onclick="switchStatsView('attribution')">归属</button>
+        </span>
+        <span class="sub attr-sub" data-v="attribution">归属=钱算谁的 · 点击名称看明细</span>
+        <span class="sub attr-sub" data-v="account" style="display:none">账户=钱从哪个账户走 · 点击名称看明细</span>
         <div id="attrButterfly" class="attr-butterfly"></div>
         <div id="attrList" style="margin-top:4px"></div>
       </div>

@@ -318,8 +318,11 @@ function showDetail(title, html, actions){
   $("#dayMask").classList.add("on");
   $("#dayList").innerHTML = html;
 }
+function txRowsHtml(items){   // 行渲染单拎出来：翻页追加只渲染新页，不重渲染已有部分
+  const absorbed = absorbedIds(items);   // 退款吸收按同一渲染批算：翻页追加只看新页（跨页的两侧各自双行显示，不合并）
+  return items.filter(x=>!absorbed.has(x.id)).map(txRow).join("");
+}
 function renderDetail(items, sums){
-  const absorbed = absorbedIds(items);
   /* 表头合计用服务端全量聚合 r.sums（前端只 sum 当前页会截断；接口恒带 sums——
      /api/transactions 无条件返回三值聚合）；退款>0 显示三项对账 */
   const e = sums.expense || 0, i = sums.income || 0, rf = sums.refund || 0;
@@ -330,13 +333,14 @@ function renderDetail(items, sums){
   const headText = `支出 ${fmt(e)} · 收入 ${fmt(i)}` + (rf > 0 ? ` · 退款 ${fmt(rf)}` : "");
   $("#daySummary").innerHTML = headHtml;
   return `<div class="sub" style="margin-bottom:6px">${headText}<span class="ro-hide"> · 点击编辑</span></div>` +
-    (items.filter(x=>!absorbed.has(x.id)).map(txRow).join("") || '<div class="sub">暂无流水</div>');
+    (txRowsHtml(items) || '<div class="sub">暂无流水</div>');
 }
 const dayGen = makeSeq();   // 明细弹窗请求代数（makeSeq 单源）：连开下一份明细/切账本触发 dayRefresh 时，
                             // 迟到的旧响应整包丢弃（同 loadTx txGen 口径）
-async function fillDayDetail(fetcher, keep=false){   // 明细弹窗统一取数渲染（日/区间/分类/人情四个入口共用）
+async function fillDayDetail(fetcher, keep=false, after=null){   // 明细弹窗统一取数渲染（日/区间/分类/人情四个入口共用）
   // keep=数据刷新（长轮询推送/回前台触发 dayRefresh）：旧内容保持到新数据到手，不再闪「加载中…」；
   // 滚动位置还原，选择态存活（已删笔从选择集清洗），重渲染后由 txSelDecorate 重插勾选框。
+  // after=渲染后回调（拿到完整响应），也在过期保护圈内——响应被更新的请求接管时不回调，避免旧数据误动新 DOM。
   // 首开(keep=false)时 showDetail 已退出选择态，sel 恒 false，同一逻辑自然无感。
   const seq = dayGen.next();
   const body = document.querySelector("#dayMask .modal-body");
@@ -352,6 +356,7 @@ async function fillDayDetail(fetcher, keep=false){   // 明细弹窗统一取数
     $("#dayList").innerHTML = renderDetail(r.items, r.sums);
     if(keep) body.scrollTop = sc;
     if(sel) txSelDecorate();
+    if(after) after(r);
   }catch(e){
     if(!dayGen.isCurrent(seq)) return;   // 过期请求的失败不再提示/改写界面（新请求已接管）
     if(keep){ msg(`明细刷新失败：${e.message}`, false); }   // 刷新失败保留旧内容
@@ -359,20 +364,61 @@ async function fillDayDetail(fetcher, keep=false){   // 明细弹窗统一取数
   }
   dayEditVis();   // 成败都按当前内容重估「编辑」按钮（空列表/加载失败均应隐藏）
 }
+/* 明细弹窗翻页加载：50 笔一页，超过在列表尾部放「下一页」按钮，点了续拉下一页就地追加——
+   只渲染新页（txRowsHtml），不重渲染已有部分，翻到多深每页开销都一样
+   （日视图/图表下钻/分类下钻/人情明细四个入口共用）。翻页态只有页号一个数：本函数
+   恒从第 1 页整页渲染（新开明细和推送刷新都走这里，续拉翻页不经过它），页号在这里归位。
+   scoped=false 不走 scopeApi（人情明细不受统计页用户筛选影响）。 */
+let _txPage = 1;
+
+async function loadTxPaged(extra, refresh, scoped = true){
+  _txPage = 1;   // 恒归位：续拉翻页不经过本函数（按钮自己带页号取数），不会被误归位——
+                 // 此前的坑：归位挂在「非刷新」条件下且只在下钻入口写，下钻翻页后点人名/某天
+                 // 会带着残留页号去取，首屏空白但总数还对
+  const fetchFn = scoped ? scopeApi : api;
+  const mkQ = page => { const q = new URLSearchParams({ledger:lid(), page, page_size:50});
+    for(const [k, v] of Object.entries(extra || {})) q.set(k, v); return q; };
+  await fillDayDetail(() => fetchFn("/api/transactions?"+mkQ(_txPage)), refresh, r => {
+    if(_txPage * 50 >= r.total) return;   // 已到末页（含空账本）：不放按钮
+    const btn = document.createElement("button");
+    btn.className = "btn btn-ghost";
+    btn.style.cssText = "width:100%;margin-top:8px";
+    let total = r.total;
+    const label = () => `下一页（已显示 ${_txPage * 50} / ${total} 笔）`;   // 按钮只在未到末页时存在，恒有 页号×50 < total
+    btn.textContent = label();
+    btn.onclick = async () => {
+      btn.textContent = "加载中…"; btn.disabled = true;
+      const seq = dayGen.next();   // 续拉接管请求代数：期间到达的旧整页渲染作废
+      try{
+        const r2 = await fetchFn("/api/transactions?"+mkQ(_txPage + 1));
+        if(!dayGen.isCurrent(seq)) return;   // 期间又发起了新的明细请求：本页丢弃（同 fillDayDetail 口径）
+        _txPage++; total = r2.total;
+        btn.insertAdjacentHTML("beforebegin", txRowsHtml(r2.items));
+        if(_txPage * 50 >= total){ btn.remove(); return; }
+        if(daySelOn()) txSelDecorate();   // 选择态下给新卡补勾选框
+        btn.disabled = false;
+        btn.textContent = label();
+      }catch(e){
+        if(!dayGen.isCurrent(seq)) return;
+        msg(`明细刷新失败：${e.message}`, false);   // 失败保留旧列表，页号没动，按钮原样可重试
+        btn.disabled = false; btn.textContent = label();
+      }
+    };
+    $("#dayList").appendChild(btn);
+  });
+}
+
 async function showDay(dd, refresh){
   dayRefresh = () => showDay(dd, true);
   if(!refresh) showDetail(`${(+dd.slice(5,7))}月${(+dd.slice(8))}日 流水`, '<div class="sub">加载中…</div>',
     `<button class="btn btn-pri" style="width:100%" onclick="openAdd('${dd}')">＋ 记一笔</button>`);   // 容器 #dayActions 带 ro-hide：只读账本整块不显示
-  await fillDayDetail(()=>scopeApi(`/api/transactions?ledger=${lid()}&from=${dd}&to=${nextDayStr(dd)}&page=1&page_size=100`), refresh);
+  await loadTxPaged({from:dd, to:nextDayStr(dd)}, refresh);
 }
 /* 图表/卡片下钻：拉流水明细 */
 async function showTxDetail(title, params, refresh){
   dayRefresh = () => showTxDetail(title, params, true);
   if(!refresh) showDetail(title, '<div class="sub">加载中…</div>');
-  // to 一律排他上界（调用方经 rangeDto/nextDayStr 单源转换），与统计/导出同口径
-  const q = new URLSearchParams({ledger:lid(), page:1, page_size:100});
-  for(const [k, v] of Object.entries(params)) q.set(k, v);
-  await fillDayDetail(()=>scopeApi("/api/transactions?"+q), refresh);
+  await loadTxPaged(params, refresh);   // 翻页态由 loadTxPaged 统一归位
 }
 function showMonthDetail(month, type){
   const to = nextMonthFirst(month);
@@ -390,12 +436,11 @@ async function showCategoryDetail(catName, range, type, refresh){
     : (categories.find(c=>c.name===catName && !c.parent_id && c.type===flow)
        || categories.find(c=>c.name===catName && !c.parent_id) || {}).id;
   if(top === undefined){ $("#dayList").innerHTML = '<div class="sub">暂无流水</div>'; dayEditVis(); return; }
-  // to 语义与 showTxDetail 一致（rangeDto 单源转排他上界，含排他位与含端位两种区间对象）
+  // to 语义与 showTxDetail 一致（rangeDto 单源转排他上界，含排他位与含端位两种区间对象）。
   // 未分类桶按 flow 侧过滤（type=支出/收入）：桶在饼图按 flow 分桶，不带 type 会连
   // 未分类的收入/转账行一起列出，下钻集合大于桶集合
-  const typeQ = top === -1 ? `&type=${flow}` : "";
-  await fillDayDetail(()=>scopeApi(`/api/transactions?ledger=${lid()}&from=${rg.from}&to=${encodeURIComponent(rangeDto(rg))}`
-    + `${typeQ}&category=${top}&page=1&page_size=500`), refresh);
+  await loadTxPaged({from: rg.from, to: rangeDto(rg), category: top,
+    ...(top === -1 ? {type: flow} : {})}, refresh);
 }
 function openAdd(dateStr){   // 新增交易：预填日期（日历日视图传入 dd），类型默认支出
   txOpen("create", {date: dateStr});
@@ -715,7 +760,7 @@ bindSearch($("#rq_q"), $("#rq_q_clear"), renderRenqing);
 async function showPersonDetail(person, refresh){
   dayRefresh = () => showPersonDetail(person, true);
   if(!refresh) showDetail(`${person} · 人情明细`, '<div class="sub">加载中…</div>');
-  await fillDayDetail(()=>api(`/api/transactions?ledger=${lid()}&page=1&page_size=200&renqing_name=${encodeURIComponent(person)}`), refresh);
+  await loadTxPaged({renqing_name: person}, refresh, false);
 }
 
 let txSelMode = false;
@@ -763,12 +808,14 @@ function txSelVis(on){
 function txSelPageIds(){
   return [...document.querySelectorAll(txSelHost + " .tx-card[data-txid]")].map(c=>+c.dataset.txid);
 }
-// 渲染后装饰（loadTx / 弹窗重渲染后调用，DOM 每次都是新渲染）：给每张卡插勾选框并接管点击
+// 渲染后装饰（loadTx / 弹窗重渲染 / 弹窗翻页追加后调用）：给没有勾选框的卡插一个并接管点击；
+// 已带勾选框的卡跳过（幂等）——翻页追加时旧卡还在选择态，重插会出双框
 function txSelDecorate(){
   if(!txSelMode) return;
   document.querySelectorAll(txSelHost + " .tx-card").forEach(card=>{
     const id = +card.dataset.txid;
     if(!id) return;
+    if(card.querySelector(".tx-sel")) return;
     const cb = document.createElement("label");
     cb.className = "tx-sel";
     cb.innerHTML = `<input type="checkbox" ${txSelSet.has(id) ? "checked" : ""}>`;

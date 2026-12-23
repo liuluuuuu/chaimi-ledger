@@ -1,5 +1,5 @@
 appname               = chaimi-ledger
-version=1.0.17
+version=1.0.18
 display_name          = 柴米记账
 desc                  = 跑在飞牛 NAS 上的家庭记账本，数据全在本机。<br>支付宝、微信、京东、美团的账单直接导入，自动分类，退款自动冲减，重复的自动跳过。<br>打一句话、拍张小票或者发张订单截图就能记账，也能对话查账。AI 功能要填自己的 API Key，百炼、智谱、DeepSeek、本地模型都行。<br>扫码绑定微信机器人后，在微信里发消息就能记账、查账，一家人可以共用一本账。<br>日历收支、分类占比、月度趋势、按人统计和人情往来，范围按月、按年或自己选。<br>日常、旅行、装修分开记，各有预算和账户；账本可以共享给家人，设成只读也行。<br>数据是一个 SQLite 文件，随时备份拷走；深浅两套主题跟随系统，也能手动切换。<br>QQ 群：<a href="https://qm.qq.com/q/3LSusMpHnO">108508834</a>，点击加群。
 platform              = all
@@ -22,4 +22,4 @@ os_min_version        = 1.2.0302
 desktop_uidir         = server
 desktop_applaunchname = chaimi-ledger.web
 reloadui              = yes
-checksum              = 543fc48f704c480735498678dd375469
+checksum              = 9ef65cdce9eefbce8f63512facc767c9

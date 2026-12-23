@@ -392,15 +392,19 @@ def _booking_context(ledger_id: int) -> tuple[str, str, str]:
     return (_top_cat_names(ledger_id), "、".join(a["name"] for a in accs), few)
 
 
+def _ledger_users(conn, ledger_id: int) -> list[str]:
+    """账本里的全部用户（attribution_groups，按排序顺序）。"""
+    return [r["name"] for r in conn.execute(
+        "SELECT name FROM attribution_groups WHERE ledger_id=? ORDER BY sort, id", (ledger_id,))]
+
+
 def _member_roster(conn, ledger_id: int) -> str:
     """成员（用户）清单，与统计页归属口径一致：用户=attribution_groups（顶栏记账人，
     手动/AI 记账默认归属其名，不经 attributions 行——只查 attributions 会漏掉纯手动账本
     的全部用户）；未归入用户的原始归属（平台导入产生）单列。用户在前，去重保序。"""
-    names = [r["name"] for r in conn.execute(
-        "SELECT name FROM attribution_groups WHERE ledger_id=? ORDER BY sort, id", (ledger_id,))]
-    names += [r["name"] for r in conn.execute(
-        "SELECT a.name FROM attributions a WHERE a.ledger_id=? AND a.group_id IS NULL "
-        "ORDER BY a.id", (ledger_id,))]
+    names = _ledger_users(conn, ledger_id) + [r["name"] for r in conn.execute(
+        "SELECT name FROM attributions WHERE ledger_id=? AND group_id IS NULL ORDER BY id",
+        (ledger_id,))]
     return "、".join(dict.fromkeys(names))   # 去重保序
 
 
@@ -916,56 +920,54 @@ def _settlement_plan(names: list, diffs: list) -> list:
     前置条件：diffs 收支守恒（_attribution_tool 已把人均取整残差归一到支出最大者）。
     模型自行心算「谁给谁多少」易错（真机踩过：欠 273.75 给出 335 的方案），
     结算方案一律以此结果为准。"""
-    creds = sorted(((n, d) for n, d in zip(names, diffs) if d > 0), key=lambda x: -x[1])
-    debts = sorted(((n, -d) for n, d in zip(names, diffs) if d < 0), key=lambda x: -x[1])
-    plan: list = []
-    i = j = 0
+    creds = sorted(([n, d] for n, d in zip(names, diffs) if d > 0), key=lambda x: -x[1])
+    debts = sorted(([n, -d] for n, d in zip(names, diffs) if d < 0), key=lambda x: -x[1])
+    plan, i, j = [], 0, 0
     while i < len(creds) and j < len(debts):
-        (nc, vc) = creds[i]
-        (nd, vd) = debts[j]
-        t = min(vc, vd)
-        if t > 0:
-            plan.append({"from": nd, "to": nc, "amount": t})
-        creds[i] = (nc, vc - t)
-        debts[j] = (nd, vd - t)
-        if creds[i][1] <= 0:
+        t = min(creds[i][1], debts[j][1])
+        plan.append({"from": debts[j][0], "to": creds[i][0], "amount": t})
+        creds[i][1] -= t
+        debts[j][1] -= t
+        if not creds[i][1]:
             i += 1
-        if debts[j][1] <= 0:
+        if not debts[j][1]:
             j += 1
     return plan
 
 
 def _attribution_tool(conn, ledger_id: int, dfrom: str, dto: str,
                       label: str, ft: str, ret) -> tuple[str, dict | None]:
-    """成员归属统计（人均/AA 场景）。人均/差额在分值上取整运算（避免浮点漂移），
-    全程分值进结果，转元统一交 ret() 的 _yuan 键名白名单——cnt/member_count
-    等计数字段不误伤。"""
+    """成员归属统计（人均/AA 场景）。账本里的全部用户（attribution_groups）默认都参与分摊，
+    区间内没记账的按 0 补齐。人均/差额在分值上取整运算（避免浮点漂移），全程分值进结果，
+    转元统一交 ret() 的 _yuan 键名白名单——cnt/member_count 等计数字段不误伤。"""
     rows = dbm.attribution_rows(conn, ledger_id, dfrom, dto)
     side = "income" if ft == "income" else "expense"
-    members = [{"name": r["person"], "cnt": r["cnt"],
-                "expense": r["expense"], "income": r["income"],
+    members = [{"name": r["person"], "cnt": r["cnt"], "expense": r["expense"], "income": r["income"],
                 **({"group_members": [m["person"] for m in r["members"]]} if r["group"] else {})}
                for r in rows]
-    vals = [r[side] for r in rows]
-    total = sum(vals)
-    n = len(rows)
+    seen = {m["name"] for m in members}
+    members += [{"name": nm, "cnt": 0, "expense": 0, "income": 0}
+                for nm in _ledger_users(conn, ledger_id) if nm not in seen]
+    vals = [m[side] for m in members]
+    total, n = sum(vals), len(members)
     avg = round(total / n) if n else 0
     diffs = [v - avg for v in vals]
-    if n and sum(diffs):
+    rem = sum(diffs)
+    if rem:
         # 人均取整残差（<n/2 分）记到支出最大者头上，diffs 恰好守恒——结算方案收支才能闭合
-        diffs[max(range(n), key=lambda i: vals[i])] -= sum(diffs)
+        diffs[vals.index(max(vals))] -= rem
     for m, d in zip(members, diffs):
         m["diff"] = d          # 该成员-人均：正=多垫付（应收），负=少付（应补）
     result = {"label": label, "type": ft, "member_count": n, "total": total,
               "average": avg,
-              "note": "金额单位元；average=总额÷有流水的成员数；diff=该成员-人均，"
+              "note": "金额单位元；members 已包含账本里的全部用户（区间内没记账的为 0 元）；"
+                      "average=总额÷members 人数；diff=该成员-人均，"
                       "正数多垫付应收、负数少付应补；settlement=算好的最少转账结算方案"
-                      "（谁给谁多少，收支已守恒），问 AA/结算时直接引用、不要自行计算；"
-                      "区间内没流水的成员不在 members 里，算 AA 时人数按对话上下文的成员清单为准",
+                      "（谁给谁多少，收支已守恒），问 AA/结算时直接引用、不要自行计算",
               "members": members,
               "settlement": _settlement_plan([m["name"] for m in members], diffs)}
     attach = _attach(label, dfrom, dto, ft,
-                     [{"name": r["person"], "net": v} for r, v in zip(rows, vals) if v > 0],
+                     [{"name": m["name"], "net": v} for m, v in zip(members, vals) if v > 0],
                      attribution=True)
     return ret(result), attach
 
@@ -1155,7 +1157,7 @@ def _chat_system(ledger_id: int, readonly: bool = False) -> str:
         "人均、差额一律不得出现；人均只在问「人均/平均」时给；"
         "差额只在问「AA/结算/谁垫付/差额」时给，且只报带正负号的数字"
         "（正负号已表意，不缀「多付/少付」等解释文字）；"
-        "区间内没流水的成员不在结果里，算 AA 时结合上面的成员清单补足人数；"
+        "结果已包含账本里的全部用户（没记账的为 0 元并已计入人均与结算方案）；"
         "用户明确问 AA/怎么结算/谁该给谁多少钱时，转账方案直接引用结果的 settlement 字段"
         "（后端已算好且收支守恒），严禁自行计算或改动谁给谁多少。" + nl +
         "其他维度路由：问「趋势/每月花多少/最近几个月」→ kind=trend；「人情往来/随礼/谁没还礼」"

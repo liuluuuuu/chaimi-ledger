@@ -66,6 +66,16 @@ cleanup_socket() {
     fi
 }
 
+# TERM 已发后等进程退净（最多 8 秒），仍活着补 KILL——uvicorn 优雅关闭可能超过一拍，
+# 不等退净就返回：框架快速重试 start 时旧进程关闭流程会删掉新进程刚建好的 socket
+wait_gone() {
+    local pid=$1 count=0
+    while check_process "$pid" && [ ${count} -lt 8 ]; do
+        sleep 1; count=$((count + 1))
+    done
+    check_process "$pid" && kill -KILL "$pid" 2>/dev/null
+}
+
 # root 时代安装兼容(仅基目录回落时触发,选卷安装全为 no-op):
 # 旧数据/旧配置通常 644 可读,拷贝接续到基目录,新文件就位(存在)后不再重复拷;
 # PKGETC 不可写时配置挪到基目录经 CHAIMI_CONF 指定,可写(框架正常准备)时不动
@@ -180,21 +190,17 @@ start_app() {
         sleep 1; i=$((i + 1))
     done
     if [ -S "${GATEWAY_SOCKET}" ]; then
-        chmod 666 "${GATEWAY_SOCKET}"
+        # 600（属主=服务账号）：连 socket 的唯一客户端是网关 trim_open_gateway，root 运行、
+        # 不受权限位限制。此前 666 等于放开本机任意账号直连 socket 伪造 X-Trim 身份头
+        # （服务端无条件信任网关注入的身份），收到 600 关掉这个面。
+        chmod 600 "${GATEWAY_SOCKET}"
         log_msg "网关 socket 就绪: ${GATEWAY_SOCKET} (/app/chaimi-ledger)"
     else
         # 超时兜底：终止慢启动进程并清 PID 文件——否则留下「假活」：下次 start 会被
-        # status 误判已在运行，而网关 socket 缺失、应用不可用。
-        # TERM 后必须等它退净（复用 stop_app 的 wait+KILL 模式）：uvicorn 优雅关闭会
-        # 删除 UDS 文件——若不等它退净就返回，框架快速重试 start 时旧进程的关闭流程
-        # 会删掉新进程刚建好的 socket（网关断流直到手动重启）
+        # status 误判已在运行，而网关 socket 缺失、应用不可用
         if check_process "${SRV_PID}"; then
             kill -TERM "${SRV_PID}" 2>/dev/null
-            local count=0
-            while check_process "${SRV_PID}" && [ ${count} -lt 8 ]; do
-                sleep 1; count=$((count + 1))
-            done
-            check_process "${SRV_PID}" && kill -KILL "${SRV_PID}" 2>/dev/null
+            wait_gone "${SRV_PID}"
             log_msg "未就绪超时：已终止慢启动进程 pid=${SRV_PID}"
         fi
         rm -f "${PID_FILE}" 2>/dev/null
@@ -211,11 +217,7 @@ stop_app() {
         pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
         if check_process "${pid}"; then
             kill -TERM "${pid}" 2>/dev/null
-            local count=0
-            while check_process "${pid}" && [ ${count} -lt 8 ]; do
-                sleep 1; count=$((count + 1))
-            done
-            check_process "${pid}" && kill -KILL "${pid}" 2>/dev/null
+            wait_gone "${pid}"
         fi
         rm -f "${PID_FILE}"
     fi

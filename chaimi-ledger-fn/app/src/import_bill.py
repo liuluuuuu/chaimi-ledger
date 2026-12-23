@@ -409,7 +409,15 @@ def _parse_one_row(r, ctx: _TplCtx) -> RawFlow | None:
     if sep and not to and sep in pay:
         pay, to = [x.strip() for x in pay.split(sep, 1)]
 
-    attr = normalize(_cellval(ctx, r, ctx.attribution_col)) if ctx.attribution_col else ctx.owner
+    # 归属直取列走别名链（新导出「原始归属」=标签原文，回导才不丢成员明细；旧文件回落「流水归属」
+    # =显示名），都为空保持原回落口径（模板 owner）
+    attr = ctx.owner if not ctx.attribution_col else ""
+    if ctx.attribution_col:
+        for nm in ([ctx.attribution_col] if isinstance(ctx.attribution_col, str) else ctx.attribution_col):
+            v = normalize(_cellval(ctx, r, nm))
+            if v:
+                attr = v
+                break
     common = dict(
         platform=tpl.get("id") or "custom", date=date_val,
         merchant=merchant, name=name, note=note,
