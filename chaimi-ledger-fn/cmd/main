@@ -9,9 +9,12 @@
 # 退出码：0 成功/运行中，1 失败，3 status 未运行。
 set -u
 
-# Python 运行时来自应用中心依赖包（manifest install_dep_apps=python312）：
-# fnOS 系统不保证自带 python3，统一前置运行时 bin 后再探测；系统 python3 仅作回落
-for _RT in /var/apps/python*/target/bin; do [ -d "$_RT" ] && PATH="$_RT:$PATH"; done
+# Python 运行时来自应用中心依赖包（manifest install_dep_apps=python312）：明确用它的
+# bin 前置 PATH（python3 与 pip 同源）。不能遍历 /var/apps/python*——设备上装有其他
+# 应用的 Python（如 3.9）时会被前置抢先，fastapi 等依赖装进 3.9 导致应用起不来
+# （应用商店审核 10330 的根因）
+PY312="/var/apps/python312/target/bin"
+[ -d "$PY312" ] && PATH="$PY312:$PATH"
 export PATH
 
 APP_DIR="${TRIM_APPDEST:-}"
